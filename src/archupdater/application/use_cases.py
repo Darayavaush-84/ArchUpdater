@@ -29,6 +29,10 @@ class ArchNewsProvider(Protocol):
     def fetch(self) -> object: ...
 
 
+class SecurityAdvisoryProvider(Protocol):
+    def fetch(self) -> object: ...
+
+
 class AurHelperDetector(Protocol):
     def fetch_pkgbuild_review(
         self,
@@ -36,9 +40,14 @@ class AurHelperDetector(Protocol):
         package_base: str | None = None,
         *,
         lock_vcs_sources: bool = False,
+        installed_version: str = "",
     ) -> AurPkgbuildReview: ...
 
+    def record_installed_commit(self, package_name: str, commit: str, version: str) -> None: ...
+
     def missing_build_dependencies(self, review: AurPkgbuildReview) -> list[str]: ...
+
+    def last_modified(self, package_name: str) -> int | None: ...
 
     def discard_pkgbuild_review(self, review: AurPkgbuildReview) -> None: ...
 
@@ -64,6 +73,7 @@ class CheckUpdates:
     arch_news_provider: ArchNewsProvider
     optional_sources_provider: OptionalSourcesProvider
     translate: Translate = lambda text: text
+    security_advisory_provider: SecurityAdvisoryProvider | None = None
 
     def run(
         self,
@@ -86,6 +96,7 @@ class CheckUpdates:
             arch_news_provider=self.arch_news_provider,
             optional_sources_provider=self.optional_sources_provider,
             translate=self.translate,
+            security_advisory_provider=self.security_advisory_provider,
         )
 
 
@@ -103,15 +114,23 @@ class PrepareUpdateInstallation:
         package_base: str | None = None,
         *,
         lock_vcs_sources: bool = False,
+        installed_version: str = "",
     ) -> AurPkgbuildReview:
         return self.aur_service_provider().fetch_pkgbuild_review(
             package_name,
             package_base,
             lock_vcs_sources=lock_vcs_sources,
+            installed_version=installed_version,
         )
+
+    def record_aur_installed_commit(self, package_name: str, commit: str, version: str) -> None:
+        self.aur_service_provider().record_installed_commit(package_name, commit, version)
 
     def aur_missing_build_dependencies(self, review: AurPkgbuildReview) -> list[str]:
         return self.aur_service_provider().missing_build_dependencies(review)
+
+    def aur_last_modified(self, package_name: str) -> int | None:
+        return self.aur_service_provider().last_modified(package_name)
 
     def discard_aur_pkgbuild_review(self, review: AurPkgbuildReview) -> None:
         self.aur_service_provider().discard_pkgbuild_review(review)

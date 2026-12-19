@@ -14,6 +14,7 @@ from archupdater.domain.command_log import CheckLogEntry
 from archupdater.domain.enums import UpdateSource
 from archupdater.domain.optional_sources import OptionalSourcesSnapshot
 from archupdater.domain.packages import PackageUpdate
+from archupdater.domain.security_advisories import advisories_fixed_by_update
 from archupdater.application.update_sources.source_backend import BackendCheckResult, SourceBackend, SourceBackendRegistry
 
 
@@ -27,12 +28,17 @@ class ArchNewsProvider(Protocol):
     def fetch(self) -> Any: ...
 
 
+class SecurityAdvisoryProvider(Protocol):
+    def fetch(self) -> Any: ...
+
+
 @dataclass(slots=True)
 class UpdateCheckCoordinator:
     source_registry: SourceBackendRegistry
     arch_news_provider: ArchNewsProvider
     optional_sources_provider: OptionalSourcesProvider
     translate: Translate
+    security_advisory_provider: SecurityAdvisoryProvider | None = None
 
     def check_updates(
         self,
@@ -81,6 +87,9 @@ class UpdateCheckCoordinator:
                 checked_at = backend_result.checked_at
 
         ensure_not_cancelled()
+        self._apply_security_advisories(packages, warnings, report)
+
+        ensure_not_cancelled()
         report(self.translate("Checking Arch Linux news..."), 98)
         news_result = self.arch_news_provider.fetch()
         ensure_not_cancelled()
@@ -102,6 +111,38 @@ class UpdateCheckCoordinator:
             source_reports=source_reports,
             arch_news_state=news_state,
         )
+
+    def _apply_security_advisories(
+        self,
+        packages: list[PackageUpdate],
+        warnings: list[str],
+        report: CheckProgress,
+    ) -> None:
+        system_packages = [
+            package for package in packages if package.source is UpdateSource.SYSTEM
+        ]
+        if self.security_advisory_provider is None or not system_packages:
+            return
+        report(self.translate("Checking security advisories..."), 97)
+        result = self.security_advisory_provider.fetch()
+        if result.warning:
+            warnings.append(result.warning)
+        if not result.advisories:
+            return
+        by_package: dict[str, list[Any]] = {}
+        for advisory in result.advisories:
+            for name in advisory.packages:
+                by_package.setdefault(name, []).append(advisory)
+        for package in system_packages:
+            candidates = by_package.get(package.name)
+            if not candidates:
+                continue
+            package.security_advisories = advisories_fixed_by_update(
+                candidates,
+                package_name=package.name,
+                current_version=package.current_version,
+                new_version=package.new_version,
+            )
 
     def _run_source_check(
         self,

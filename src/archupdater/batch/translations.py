@@ -138,14 +138,12 @@ TRANSLATION_MARKERS = (
         "Selected Flatpak updates were installed, but Flatpak reported a follow-up error.",
     ),
     QT_TRANSLATE_NOOP(
-        "BatchUpdateRunner", "Could not safely refresh the pacman transaction preview."
+        "BatchUpdateRunner", "A Flatpak app changed. Check for updates again to review its permissions."
     ),
-    QT_TRANSLATE_NOOP("BatchUpdateRunner", "No reviewed system updates remain available."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "The changed system transaction was not approved."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "Could not prepare the Flatpak transaction."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "Flatpak returned an invalid transaction preview."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "Flatpak cleanup failed."),
-    QT_TRANSLATE_NOOP("BatchUpdateRunner", "System Update Changed"),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "Could not build and install the reviewed AUR package."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "Skipped AUR updates: {packages}."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "{scope} refs: {refs}"),
@@ -168,6 +166,19 @@ TRANSLATION_MARKERS = (
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "The changed Flatpak transaction was not approved."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "PKGBUILD review was cancelled."),
     QT_TRANSLATE_NOOP("BatchUpdateRunner", "Skipped {package}: PKGBUILD review was cancelled."),
+    QT_TRANSLATE_NOOP("BatchUpdateRunner", "Skipped {package}: {reason}"),
+    QT_TRANSLATE_NOOP(
+        "BatchUpdateRunner",
+        "ArchUpdater could not confirm when this AUR update was published.",
+    ),
+    QT_TRANSLATE_NOOP(
+        "BatchUpdateRunner",
+        "The package changed on the AUR after the last check. Check for updates again.",
+    ),
+    QT_TRANSLATE_NOOP(
+        "BatchUpdateRunner",
+        "It was published recently; ArchUpdater waits until {date} before installing it.",
+    ),
     QT_TRANSLATE_NOOP(
         "BatchUpdateRunner",
         "Missing build dependencies for {package}: {dependencies}. Install them explicitly before retrying.",

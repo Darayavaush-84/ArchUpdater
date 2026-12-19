@@ -11,6 +11,12 @@ from archupdater.domain.package_metadata import (
 )
 from archupdater.domain.packages import PackageUpdate
 from archupdater.domain.kde_addons import kde_addon_type_label
+from archupdater.presentation.package_notices import (
+    PackageNotice,
+    package_notices,
+    permission_technical_details,
+    security_technical_details,
+)
 
 
 Translate = Callable[[str], str]
@@ -44,6 +50,8 @@ class PackageDetailsViewModel:
     metrics: list[PackageDetailsMetric]
     rows: list[PackageDetailsRow]
     chip_sections: list[PackageDetailsChipSection]
+    notices: list[PackageNotice] = field(default_factory=list)
+    can_install_now: bool = False
 
 
 def build_package_details_view_model(
@@ -182,7 +190,14 @@ def build_package_details_view_model(
                 ],
             ),
             PackageDetailsChipSection("warnings", _clean_values(package.warnings)),
+            PackageDetailsChipSection("security_details", security_technical_details(package)),
+            PackageDetailsChipSection(
+                "permission_details",
+                permission_technical_details(package),
+            ),
         ],
+        notices=package_notices(package),
+        can_install_now=package.held_back,
     )
 
 

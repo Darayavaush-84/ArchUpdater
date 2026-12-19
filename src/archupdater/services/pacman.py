@@ -10,7 +10,7 @@ from PySide6.QtCore import QCoreApplication
 
 from archupdater.services.checkupdates_workspace import CheckupdatesDbWorkspace
 from archupdater.domain.check_results import UpdateCheckResult
-from archupdater.domain.command_log import CheckLogEntry, CommandLogEntry
+from archupdater.domain.command_log import CheckLogEntry
 from archupdater.domain.enums import UpdateSource
 from archupdater.domain.package_metadata import SystemPackageMetadata
 from archupdater.domain.packages import PackageUpdate
@@ -72,74 +72,41 @@ class PacmanUpdateService:
         *,
         use_local_db: bool = False,
     ) -> UpdateCheckResult:
-        logs = []
-        metadata_db_path: Path | None = None
+        logs: list[CheckLogEntry] = []
         try:
             self._report_progress(
                 progress_callback,
                 QCoreApplication.translate("PacmanUpdateService", "Querying updates"),
                 40,
             )
-            query_log, preparation_logs, metadata_db_path = self._query_updates(
-                use_local_db=use_local_db
-            )
-            logs.extend(preparation_logs)
-            logs.append(query_log)
-
-            no_updates = (
-                query_log.exit_code in (0, 1, 2)
-                and not query_log.stdout.strip()
-                and not query_log.stderr.strip()
-            )
-            if query_log.exit_code != 0 and not no_updates:
-                stderr = query_log.stderr.strip() or query_log.stdout.strip()
-                fallback_details = (
-                    QCoreApplication.translate(
-                        "PacmanUpdateService",
-                        "pacman returned a non-zero exit code.",
-                    )
-                    if use_local_db
-                    else QCoreApplication.translate(
-                        "PacmanUpdateService",
-                        "checkupdates returned a non-zero exit code.",
-                    )
-                )
+            if use_local_db:
+                return self._read_updates(None, logs, progress_callback)
+            if not self._has_command("checkupdates"):
                 raise PacmanServiceError(
                     QCoreApplication.translate(
                         "PacmanUpdateService",
-                        "Failed to query updates: {details}",
-                    ).format(details=stderr or fallback_details),
-                    logs=logs,
+                        "Update discovery requires `checkupdates` from pacman-contrib.",
+                    )
                 )
-
-            packages, unparsed_lines = self._parse_update_output(query_log.stdout)
-            warnings = []
-            if unparsed_lines:
-                warnings.append(
-                    QCoreApplication.translate(
-                        "PacmanUpdateService",
-                        "Some pacman update lines could not be parsed: {lines}",
-                    ).format(lines="; ".join(unparsed_lines[:3]))
+            # Effective configuration includes repositories, mirrors and Include files.
+            config = self.runner.run(["pacman-conf"], timeout_seconds=5)
+            if config.exit_code or not config.stdout.strip():
+                raise PacmanServiceError(config.stderr.strip() or "pacman-conf failed.")
+            with self.checkupdates_workspace.acquire(config.stdout) as database:
+                refresh = self.runner.run(
+                    ["checkupdates"],
+                    timeout_seconds=self.QUERY_TIMEOUT_SECONDS,
+                    extra_env={"CHECKUPDATES_DB": str(database)},
                 )
-            ignore_patterns, ignore_log = self._load_ignore_patterns()
-            logs.append(ignore_log)
-            for package in packages:
-                self._apply_selection_policy(package, ignore_patterns=ignore_patterns)
-            if packages:
-                self._load_metadata(
-                    packages,
-                    logs=logs,
-                    ignore_patterns=ignore_patterns,
-                    database_path=metadata_db_path,
-                    progress_callback=progress_callback,
-                )
-
-            return UpdateCheckResult(
-                packages=packages,
-                checked_at=query_log.started_at,
-                logs=logs,
-                warnings=warnings,
-            )
+                logs.append(refresh)
+                if refresh.exit_code not in {0, 2}:
+                    raise PacmanServiceError(
+                        refresh.stderr.strip() or refresh.stdout.strip() or QCoreApplication.translate(
+                            "PacmanUpdateService", "checkupdates returned a non-zero exit code."
+                        ),
+                        logs=logs,
+                    )
+                return self._read_updates(database, logs, progress_callback)
         except CommandNotAvailableError as exc:
             raise PacmanServiceError(
                 QCoreApplication.translate(
@@ -147,65 +114,67 @@ class PacmanUpdateService:
                     "A required pacman command is not available: {details}",
                 ).format(details=exc)
             ) from exc
-        except CommandRunnerError as exc:
+        except (OSError, CommandRunnerError) as exc:
             raise PacmanServiceError(str(exc), logs=logs) from exc
-        finally:
-            if metadata_db_path is not None:
-                self._cleanup_checkupdates_db_path(metadata_db_path)
 
-    def _query_updates(
+    def _read_updates(
         self,
-        *,
-        use_local_db: bool = False,
-    ) -> tuple[CommandLogEntry, list[CommandLogEntry], Path | None]:
-        if use_local_db:
-            return (
-                self.runner.run(
-                    ["pacman", "-Qu"],
-                    timeout_seconds=self.QUERY_TIMEOUT_SECONDS,
-                ),
-                [],
-                None,
-            )
+        metadata_db_path: Path | None,
+        logs: list[CheckLogEntry],
+        progress_callback: Callable[[str, int], None] | None,
+    ) -> UpdateCheckResult:
+        command = ["pacman", "-Qu"]
+        if metadata_db_path is not None:
+            command.extend(["--dbpath", str(metadata_db_path), "--color", "never"])
+        query_log = self.runner.run(command, timeout_seconds=self.QUERY_TIMEOUT_SECONDS)
+        logs.append(query_log)
 
-        if not self._has_command("checkupdates"):
+        no_updates = (
+            query_log.exit_code == 1
+            and not query_log.stdout.strip()
+            and not query_log.stderr.strip()
+        )
+        if query_log.exit_code != 0 and not no_updates:
+            stderr = query_log.stderr.strip() or query_log.stdout.strip()
+            fallback_details = QCoreApplication.translate(
+                "PacmanUpdateService", "pacman returned a non-zero exit code."
+            )
             raise PacmanServiceError(
                 QCoreApplication.translate(
                     "PacmanUpdateService",
-                    "Update discovery requires `checkupdates` from pacman-contrib.",
-                )
+                    "Failed to query updates: {details}",
+                ).format(details=stderr or fallback_details),
+                logs=logs,
             )
 
-        checkupdates_db_path = self._fresh_checkupdates_db_path()
-        try:
-            refresh_log = self.runner.run(
-                ["checkupdates"],
-                timeout_seconds=self.QUERY_TIMEOUT_SECONDS,
-                extra_env={"CHECKUPDATES_DB": str(checkupdates_db_path)},
+        packages, unparsed_lines = self._parse_update_output(query_log.stdout)
+        warnings = []
+        if unparsed_lines:
+            warnings.append(
+                QCoreApplication.translate(
+                    "PacmanUpdateService",
+                    "Some pacman update lines could not be parsed: {lines}",
+                ).format(lines="; ".join(unparsed_lines[:3]))
             )
-            if refresh_log.exit_code not in {0, 2}:
-                return refresh_log, [], checkupdates_db_path
-            query_log = self.runner.run(
-                [
-                    "pacman",
-                    "-Qu",
-                    "--dbpath",
-                    str(checkupdates_db_path),
-                    "--color",
-                    "never",
-                ],
-                timeout_seconds=self.QUERY_TIMEOUT_SECONDS,
+        ignore_patterns, ignore_log = self._load_ignore_patterns()
+        logs.append(ignore_log)
+        for package in packages:
+            self._apply_selection_policy(package, ignore_patterns=ignore_patterns)
+        if packages:
+            self._load_metadata(
+                packages,
+                logs=logs,
+                ignore_patterns=ignore_patterns,
+                database_path=metadata_db_path,
+                progress_callback=progress_callback,
             )
-            return query_log, [refresh_log], checkupdates_db_path
-        except BaseException:
-            self._cleanup_checkupdates_db_path(checkupdates_db_path)
-            raise
 
-    def _fresh_checkupdates_db_path(self) -> Path:
-        return self.checkupdates_workspace.create_run_path()
-
-    def _cleanup_checkupdates_db_path(self, path: Path) -> None:
-        self.checkupdates_workspace.cleanup_run_path(path)
+        return UpdateCheckResult(
+            packages=packages,
+            checked_at=query_log.started_at,
+            logs=logs,
+            warnings=warnings,
+        )
 
     def _load_metadata(
         self,
@@ -285,13 +254,14 @@ class PacmanUpdateService:
         return packages, unparsed_lines
 
     def _apply_remote_metadata(self, packages: list[PackageUpdate], raw_output: str) -> None:
-        metadata_by_name = {
-            section.get("Name", ""): section
-            for section in self._parse_sections(raw_output)
-            if section.get("Name")
-        }
+        # pacman -Si can return the same name from several repositories.
+        # Keep repository priority and use the dependencies of the reviewed version.
+        candidates: dict[tuple[str, str], dict[str, str]] = {}
+        for section in self._parse_sections(raw_output):
+            if section.get("Name") and section.get("Version"):
+                candidates.setdefault((section["Name"], section["Version"]), section)
         for package in packages:
-            metadata = metadata_by_name.get(package.name)
+            metadata = candidates.get((package.name, package.new_version))
             if not metadata:
                 continue
             source_metadata = self._system_metadata(package)

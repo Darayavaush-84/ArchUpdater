@@ -528,6 +528,21 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.window.update_controller._update_client = None
         self.window._tray_controller = None
 
+    def test_restart_closes_window_despite_tray_and_finished_self_update(self) -> None:
+        self.window = self._create_window(packages=[])
+        tray = type("TrayStub", (), {"is_active": lambda self: True})()
+        self.window._tray_controller = tray  # type: ignore[assignment]
+        self.window.update_controller.set_self_update_busy(True)
+
+        self.window.prepare_exit_for_restart()
+        with patch("archupdater.presentation.main_window.window.QMessageBox.warning") as warning:
+            closed = self.window.close()
+
+        self.assertTrue(closed)
+        warning.assert_not_called()
+        self.window.update_controller.set_self_update_busy(False)
+        self.window._tray_controller = None
+
     def test_quit_from_tray_is_blocked_while_operation_is_busy(self) -> None:
         self.window = self._create_window(packages=[])
         active_client = object()
@@ -852,6 +867,29 @@ class MainWindowIntegrationTests(unittest.TestCase):
             "Error: post-update refresh failed",
         )
         self.assertEqual(self._visible_package_names(), [])
+
+    def test_failed_system_preview_refreshes_against_remote_repositories(self) -> None:
+        package = self._package("bash", UpdateSource.SYSTEM, repository="core")
+        service = FakeUpdateService(UpdateCheckResult([package], datetime.now(), []))
+        self.window = MainWindow(
+            service=service, settings=FakeSettingsService(), state_cache=FakeStateCache(),
+        )
+        self.window.show()
+        self._wait_for_check(self.window)
+        self._process_events(50)
+        self.window._state.active_update_packages = [package]
+        with (
+            patch("archupdater.presentation.update_completion_coordinator.QTimer.singleShot") as timer,
+            patch("archupdater.presentation.update_completion_coordinator.QMessageBox.warning"),
+        ):
+            self.window.apply_update_completed(
+                False, "Sync failed", BatchOutcome.SYSTEM_TRANSACTION_FAILED.value
+            )
+        timer.call_args.args[1]()
+        self._wait_for_check(self.window)
+        self._process_events(50)
+        self.assertEqual(service.local_system_db_calls, [False, False])
+        self.assertEqual(self._visible_package_names(), ["bash"])
 
     def test_post_update_refresh_uses_local_system_database(self) -> None:
         package = self._package("bash", UpdateSource.SYSTEM, repository="core")

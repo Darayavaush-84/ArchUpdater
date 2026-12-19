@@ -8,7 +8,19 @@ from pathlib import PurePosixPath
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QMessageBox, QWidget
 
-from archupdater.domain.aur import AurPkgbuildReview, AurReviewFile, AurVcsSource
+from archupdater.domain.packages import PackageUpdate
+from archupdater.domain.aur import (
+    AurPkgbuildReview,
+    AurPreviousFile,
+    AurReviewAssessment,
+    AurReviewChange,
+    AurReviewFile,
+    AurReviewFinding,
+    AurReviewOutcome,
+    AurRiskSignal,
+    AurVcsSource,
+)
+from archupdater.presentation.pacman_confirmation import confirm_transaction, removal_question
 from archupdater.presentation.aur_pkgbuild_review_dialog import confirm_aur_pkgbuild_review
 
 
@@ -21,6 +33,7 @@ def handle_question_request(
     *,
     parent: QWidget,
     payload: object,
+    packages: list[PackageUpdate] | None = None,
     submit_response: Callable[[str, object], None],
     cancel_question: Callable[[str], None],
 ) -> None:
@@ -38,14 +51,12 @@ def handle_question_request(
         title = QCoreApplication.translate("UpdateInteractionDialogs", "Pacman confirmation")
         buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         if details:
-            dialog = QMessageBox(QMessageBox.Icon.Warning, title, message, buttons, parent)
-            dialog.setDefaultButton(QMessageBox.StandardButton.No)
-            dialog.setDetailedText(details)
-            answer = dialog.exec()
-        else:
-            answer = QMessageBox.question(
-                parent, title, message, buttons, QMessageBox.StandardButton.No,
-            )
+            accepted = confirm_transaction(parent, title, details, packages or [])
+            submit_response(question_id, accepted)
+            return
+        warning = removal_question(message)
+        ask = QMessageBox.warning if warning else QMessageBox.question
+        answer = ask(parent, title, warning or message, buttons, QMessageBox.StandardButton.No)
         submit_response(question_id, answer == QMessageBox.StandardButton.Yes)
         return
     if data.get("question_type") == "transaction_change":
@@ -231,6 +242,23 @@ def _review_from_payload(data: dict[object, object]) -> AurPkgbuildReview | None
         seen_source_names.add(name)
         vcs_sources.append(AurVcsSource(name, url, branch, source_commit.lower()))
 
+    previous_commit = data.get("previous_commit", "")
+    if not isinstance(previous_commit, str) or (
+        previous_commit and _COMMIT_RE.fullmatch(previous_commit) is None
+    ):
+        return None
+    previous_files = _previous_files_from_payload(data.get("previous_files", []))
+    if previous_files is None:
+        return None
+    assessment_payload = data.get("assessment")
+    assessment = (
+        _assessment_from_payload(assessment_payload, reviewed_files)
+        if assessment_payload is not None
+        else None
+    )
+    if assessment_payload is not None and assessment is None:
+        return None
+
     return AurPkgbuildReview(
         package_name=package_name,
         package_base=package_base,
@@ -239,4 +267,103 @@ def _review_from_payload(data: dict[object, object]) -> AurPkgbuildReview | None
         digest=digest.lower(),
         files=tuple(reviewed_files),
         vcs_sources=tuple(vcs_sources),
+        previous_commit=previous_commit.lower(),
+        previous_files=previous_files,
+        assessment=assessment,
+    )
+
+
+def _valid_relative_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and bool(path)
+        and len(path) <= 4096
+        and not PurePosixPath(path).is_absolute()
+        and ".." not in PurePosixPath(path).parts
+        and PurePosixPath(path).as_posix() == path
+    )
+
+
+def _previous_files_from_payload(raw_files: object) -> tuple[AurPreviousFile, ...] | None:
+    if not isinstance(raw_files, list):
+        return None
+    files: list[AurPreviousFile] = []
+    seen: set[str] = set()
+    total_size = 0
+    for raw_file in raw_files:
+        if not isinstance(raw_file, dict) or set(raw_file) != {"path", "content"}:
+            return None
+        path = raw_file["path"]
+        content = raw_file["content"]
+        if not _valid_relative_path(path) or path in seen or not isinstance(content, str):
+            return None
+        total_size += len(content.encode("utf-8"))
+        if total_size > _MAX_REVIEW_BYTES:
+            return None
+        seen.add(path)
+        files.append(AurPreviousFile(path=path, content=content))
+    return tuple(files)
+
+
+def _assessment_from_payload(
+    raw: object,
+    reviewed_files: list[AurReviewFile],
+) -> AurReviewAssessment | None:
+    if not isinstance(raw, dict) or set(raw) != {
+        "outcome",
+        "findings",
+        "changes",
+        "new_dependencies",
+    }:
+        return None
+    try:
+        outcome = AurReviewOutcome(raw["outcome"])
+        changes = tuple(AurReviewChange(value) for value in raw["changes"])
+    except (TypeError, ValueError):
+        return None
+    raw_findings = raw["findings"]
+    dependencies = raw["new_dependencies"]
+    if (
+        not isinstance(raw_findings, list)
+        or not isinstance(dependencies, list)
+        or len(raw_findings) > 512
+        or not all(isinstance(value, str) and len(value) <= 512 for value in dependencies)
+    ):
+        return None
+    line_counts = {item.path: len(item.content.splitlines()) for item in reviewed_files}
+    findings: list[AurReviewFinding] = []
+    for raw_finding in raw_findings:
+        if not isinstance(raw_finding, dict) or set(raw_finding) != {
+            "signal",
+            "path",
+            "line",
+            "detail",
+        }:
+            return None
+        try:
+            signal = AurRiskSignal(raw_finding["signal"])
+        except ValueError:
+            return None
+        path = raw_finding["path"]
+        line = raw_finding["line"]
+        detail = raw_finding["detail"]
+        if (
+            not isinstance(path, str)
+            or (path and path not in line_counts)
+            or isinstance(line, bool)
+            or not isinstance(line, int)
+            or line < 0
+            or (path and line > line_counts[path])
+            or not isinstance(detail, str)
+            or len(detail) > 4096
+        ):
+            return None
+        findings.append(AurReviewFinding(signal, path, line, detail))
+    if (outcome is AurReviewOutcome.CAUTION) != bool(findings):
+        return None
+    return AurReviewAssessment(
+        outcome=outcome,
+        findings=tuple(findings),
+        changes=changes,
+        new_dependencies=tuple(dependencies),
     )

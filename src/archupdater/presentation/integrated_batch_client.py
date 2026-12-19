@@ -43,7 +43,7 @@ class IntegratedBatchUpdateClient(QObject):
         super().__init__(parent)
         self._plan = plan
         self._python_executable = python_executable or sys.executable
-        self._module_search_path = module_search_path or Path(__file__).resolve().parents[2]
+        self._module_search_path = module_search_path or Path(__file__).absolute().parents[2]
         self._process = QProcess(self)
         self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._process.started.connect(self._on_started)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication
@@ -13,6 +14,7 @@ from archupdater.services import aur_metadata
 from archupdater.services.aur_errors import AurBuildError as AurBuildError
 from archupdater.services.aur_errors import AurPkgbuildFetchError as AurPkgbuildFetchError
 from archupdater.services.aur_review import AurReviewManager
+from archupdater.services.aur_review_state import AurReviewStateStore
 from archupdater.services.aur_rpc import AurRpcClient
 from archupdater.services.aur_vcs import AurVcsTracker
 from archupdater.services.aur_vcs_state import AurVcsStateStore
@@ -30,6 +32,7 @@ class AurUpdateService:
         rpc: AurRpcClient | None = None,
         vcs: AurVcsTracker | None = None,
         reviews: AurReviewManager | None = None,
+        review_state: AurReviewStateStore | None = None,
     ) -> None:
         self.runner = runner
         self.rpc = rpc if rpc is not None else AurRpcClient()
@@ -39,6 +42,7 @@ class AurUpdateService:
         self.reviews = (
             reviews if reviews is not None else AurReviewManager(runner, self.rpc, self.vcs)
         )
+        self.review_state = review_state if review_state is not None else AurReviewStateStore()
 
     QUERY_TIMEOUT_SECONDS = 120
     INFO_TIMEOUT_SECONDS = 120
@@ -118,6 +122,7 @@ class AurUpdateService:
         aur_metadata.apply_aur_rpc_metadata(
             result.packages, self.rpc.fetch_metadata(result.packages)
         )
+        self._observe_maintainers(result.packages)
         unresolved = [
             package.name
             for package in result.packages
@@ -166,10 +171,60 @@ class AurUpdateService:
                 output_parts.append(info_log.stdout)
         return "\n\n".join(output_parts)
 
+    def _observe_maintainers(self, packages: list[PackageUpdate]) -> None:
+        now = int(time.time())
+        for package in packages:
+            metadata = aur_metadata.aur_metadata(package)
+            if metadata.package_base:
+                self.review_state.observe_maintainer(metadata.package_base, metadata.maintainer, now)
+
+    def _rpc_info(self, package_name: str) -> dict[str, object] | None:
+        payload = self.rpc.fetch_chunk([package_name])
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list):
+            return None
+        return next(
+            (
+                item
+                for item in results
+                if isinstance(item, dict) and item.get("Name") == package_name
+            ),
+            None,
+        )
+
+    def last_modified(self, package_name: str) -> int | None:
+        info = self._rpc_info(package_name)
+        return aur_metadata.parse_timestamp(info.get("LastModified")) if info else None
+
     def fetch_pkgbuild_review(
-        self, package_name: str, package_base: str | None = None, *, lock_vcs_sources: bool = False
+        self,
+        package_name: str,
+        package_base: str | None = None,
+        *,
+        lock_vcs_sources: bool = False,
+        installed_version: str = "",
     ) -> AurPkgbuildReview:
-        return self.reviews.prepare(package_name, package_base, lock_vcs_sources=lock_vcs_sources)
+        previous_maintainer: str | None = None
+        info = self._rpc_info(package_name)
+        resolved_base = str(info.get("PackageBase") or "") if info else ""
+        if info and resolved_base:
+            now = int(time.time())
+            self.review_state.observe_maintainer(
+                resolved_base, aur_metadata.optional_str(info.get("Maintainer")), now
+            )
+            previous_maintainer = self.review_state.recent_maintainer_change(resolved_base, now)
+        return self.reviews.prepare(
+            package_name,
+            package_base,
+            lock_vcs_sources=lock_vcs_sources,
+            installed_version=installed_version,
+            installed_commit=self.review_state.installed_commit(package_name, installed_version),
+            maintainer_changed=previous_maintainer is not None,
+            previous_maintainer=previous_maintainer or "",
+        )
+
+    def record_installed_commit(self, package_name: str, commit: str, version: str) -> None:
+        self.review_state.record_installed_commit(package_name, commit, version)
 
     def missing_build_dependencies(self, review: AurPkgbuildReview) -> list[str]:
         return self.reviews.missing_build_dependencies(review)

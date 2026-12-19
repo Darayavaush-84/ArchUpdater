@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -22,7 +21,7 @@ class CheckupdatesDbWorkspaceTests(unittest.TestCase):
             try:
                 self.assertEqual(
                     workspace.root_path(),
-                    Path(tmp) / "archupdater" / "checkupdates-db-runs",
+                    Path(tmp) / "archupdater" / "pacman",
                 )
             finally:
                 if old_cache_home is None:
@@ -30,37 +29,41 @@ class CheckupdatesDbWorkspaceTests(unittest.TestCase):
                 else:
                     os.environ["XDG_CACHE_HOME"] = old_cache_home
 
-    def test_create_run_path_prunes_stale_runs(self) -> None:
+    def test_reuse_lock_and_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = CheckupdatesDbWorkspace(cache_home=Path(tmp), stale_seconds=10)
-            root = workspace.root_path()
-            root.mkdir(parents=True)
-            stale = root / "run-stale"
-            stale.mkdir()
-            fresh = root / "run-fresh"
-            fresh.mkdir()
-            old_timestamp = time.time() - 60
-            os.utime(stale, (old_timestamp, old_timestamp))
+            workspace = CheckupdatesDbWorkspace(Path(tmp))
+            with workspace.acquire("core") as db:
+                (db / "sync").mkdir()
+                archive = db / "sync/core.db"
+                archive.write_bytes(b"index")
+                with self.assertRaisesRegex(OSError, "already running"):
+                    with workspace.acquire("other"):
+                        self.fail("overlapping check")
+            with workspace.acquire("core") as reused:
+                self.assertEqual(reused, db)
+                self.assertEqual(archive.read_bytes(), b"index")
+            archive.write_bytes(b"broken")
+            with workspace.acquire("core"):
+                self.assertFalse(archive.exists())
+                archive.parent.mkdir()
+                archive.write_bytes(b"new")
+            with workspace.acquire("other"):
+                self.assertFalse(archive.exists())
 
-            created = workspace.create_run_path()
-
-            self.assertFalse(stale.exists())
-            self.assertTrue(fresh.exists())
-            self.assertTrue(created.exists())
-
-    def test_cleanup_run_path_refuses_to_delete_root_or_outside_path(self) -> None:
+    def test_failed_scan_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = CheckupdatesDbWorkspace(cache_home=Path(tmp))
-            root = workspace.root_path()
-            root.mkdir(parents=True)
+            workspace = CheckupdatesDbWorkspace(Path(tmp))
             outside = Path(tmp) / "outside"
             outside.mkdir()
-
-            workspace.cleanup_run_path(root)
-            workspace.cleanup_run_path(outside)
-
-            self.assertTrue(root.exists())
-            self.assertTrue(outside.exists())
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                with workspace.acquire("core") as db:
+                    (db / "local").symlink_to(outside)
+                    (db / "sync").mkdir()
+                    raise RuntimeError("offline")
+            with workspace.acquire("core") as db:
+                self.assertFalse((db / "sync").exists())
+                self.assertFalse((db / "local").is_symlink())
+                self.assertTrue(outside.is_dir())
 
 
 if __name__ == "__main__":

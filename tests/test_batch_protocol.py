@@ -37,6 +37,7 @@ class BatchProtocolTests(unittest.TestCase):
                 "app/org.example.App/x86_64/stable",
                 installation_scope="user",
                 expected_version="2.0",
+                flatpak_commit="a" * 64,
             ),
             UpdatePlanItem(
                 UpdateSource.FLATPAK,
@@ -134,6 +135,15 @@ class BatchProtocolTests(unittest.TestCase):
         payload["items"][0]["expected_version"] = "r2.bbbbbbb-1"
         with self.assertRaisesRegex(ValueError, "latest-commit"):
             deserialize_update_plan_payload(payload)
+
+    def test_flatpak_apps_require_a_full_commit(self) -> None:
+        for commit in (None, "ab" * 6, "x" * 64):
+            item = UpdatePlanItem(
+                UpdateSource.FLATPAK, "app/org.example.App/x86_64/stable",
+                installation_scope="user", expected_version="2.0", flatpak_commit=commit,
+            )
+            with self.assertRaisesRegex(ValueError, "reviewed commit"):
+                deserialize_update_plan_payload(serialize_update_plan(UpdatePlan([item])))
 
     def test_update_plan_payload_rejects_flatpak_option_injection(self) -> None:
         for target_id in ("--assumeyes", "app/org.example.App/../../etc"):

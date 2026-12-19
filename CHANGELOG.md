@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.3.0] - 2026-12-19
+
+**Added**
+- First-run setup lets you choose your language, startup behavior, check schedule and update preferences. Existing users keep their settings.
+- Security advisories highlight system updates that fix known vulnerabilities. Updates remain available if the advisory service is offline.
+- AUR reviews compare build files with the installed version and flag recent maintainer changes. If the previous version is unavailable, ArchUpdater recommends skipping the update.
+- The Flatpak permissions dialog shows new permissions and lets you skip individual apps.
+
+**Security**
+- AUR updates wait 72 hours after publication by default. You can change the delay or approve an update early. Development packages that track upstream commits are exempt.
+- Flatpak checks the exact app revision before installation. If the revision changes, ArchUpdater asks for a fresh review. Apps whose permissions cannot be checked stay unselected.
+
+**Changed**
+- Pacman confirmations show package changes, new dependencies and the additional disk space required when available.
+- Pacman checks reuse a private repository cache and rebuild it if damaged or incompatible. Installation skips a second preview download and still asks for confirmation if the final transaction changes.
+- You can restart ArchUpdater after changing the language in Preferences. Italian, German, French and Spanish translations have been updated.
+
+**Fixed**
+- Failed or cancelled system updates trigger a fresh check to avoid incorrectly reporting that the system is up to date.
+- AUR reviews ignore saved commits for other installed versions and flag extra build instructions on version or checksum lines.
+- Starting external commands from the desktop app avoids a possible hang in multithreaded processes.
+
+**Upgrade note**
+- Run `sudo ./install.sh` once from the 1.3.0 source directory to update the launchers for Python minor upgrades and install missing system dependencies, including `python-gobject` for Flatpak. An in-app update alone does not replace older launchers.
+
 ## [1.2.1] - 2026-11-15
 
 **Security**
@@ -106,6 +131,7 @@
 
 Initial public stable release: one desktop interface for system packages, optional AUR and Flatpak updates, firmware and Plasma add-ons, with Arch News, system tray integration and five interface languages.
 
+[1.3.0]: https://github.com/Darayavaush-84/ArchUpdater/releases/tag/v1.3.0
 [1.2.1]: https://github.com/Darayavaush-84/ArchUpdater/releases/tag/v1.2.1
 [1.2.0]: https://github.com/Darayavaush-84/ArchUpdater/releases/tag/v1.2.0
 [1.1.1]: https://github.com/Darayavaush-84/ArchUpdater/releases/tag/v1.1.1

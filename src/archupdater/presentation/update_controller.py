@@ -109,6 +109,9 @@ class UpdateController(QObject):
     def is_busy(self) -> bool:
         return self._self_update_busy or self._worker_thread is not None or self._update_client is not None
 
+    def is_update_running(self) -> bool:
+        return self._self_update_busy or self._update_client is not None
+
     def set_self_update_busy(self, busy: bool) -> None:
         self._self_update_busy = busy
         self.busy_changed.emit(self.is_busy())

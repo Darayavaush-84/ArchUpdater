@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from archupdater.application.helper_protocol import HelperEventType, translate
+from archupdater.domain.flatpak_permissions import flatpak_update_groups
 from archupdater.helper.actions import update_commands
 from archupdater.helper.actions.common import (
     EmitEvent,
@@ -17,6 +18,7 @@ def run_flatpak_system_update(
     refs: list[str],
     expected_versions: dict[str, str],
     *,
+    expected_commits: dict[str, str],
     emit_event: EmitEvent,
     emit_log: EmitLog,
 ) -> int:
@@ -63,7 +65,13 @@ def run_flatpak_system_update(
         and re.fullmatch(r"[0-9a-f]{12,64}", columns[3])
         and columns[0] in refs
     }
-    if actual_versions != expected_versions or set(target_commits) != set(refs):
+    if (
+        actual_versions != expected_versions
+        or set(target_commits) != set(refs)
+        or set(expected_commits) != {ref for ref in refs if not ref.startswith("runtime/")}
+        or any(not re.fullmatch(r"[0-9a-f]{64}", pin) or not pin.startswith(target_commits[ref])
+               for ref, pin in expected_commits.items())
+    ):
         message = translate(
             "PrivilegedHelper",
             "The Flatpak transaction changed after it was reviewed.",
@@ -78,28 +86,32 @@ def run_flatpak_system_update(
         return 3
 
     emit_event(HelperEventType.STATUS, value="running")
-    update_code, _update_output = update_commands.stream_command(
-        update_commands._critical_command(
-            [
-                str(FLATPAK_PATH),
-                "update",
-                "--system",
-                "--assumeyes",
-                "--noninteractive",
-                "--",
-                *refs,
-            ]
-        ),
-        emit_log=emit_log,
-        survive_parent_exit=True,
-    )
-    if update_code != 0:
-        message = translate(
-            "PrivilegedHelper",
-            "flatpak exited with code {code}.",
-        ).format(code=update_code)
-        emit_event(HelperEventType.COMPLETED, success=False, message=message)
-        return 3
+    target_commits.update(expected_commits)
+    for group in flatpak_update_groups(refs):
+        pin = expected_commits.get(group[0])
+        update_code, _update_output = update_commands.stream_command(
+            update_commands._critical_command(
+                [
+                    str(FLATPAK_PATH),
+                    "update",
+                    "--system",
+                    "--assumeyes",
+                    "--noninteractive",
+                    *([f"--commit={pin}"] if pin else []),
+                    "--",
+                    *group,
+                ]
+            ),
+            emit_log=emit_log,
+            survive_parent_exit=True,
+        )
+        if update_code != 0:
+            message = translate(
+                "PrivilegedHelper",
+                "flatpak exited with code {code}.",
+            ).format(code=update_code)
+            emit_event(HelperEventType.COMPLETED, success=False, message=message)
+            return 3
 
     completed_refs: set[str] = set()
     for ref in refs:

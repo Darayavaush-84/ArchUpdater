@@ -595,6 +595,7 @@ class PrivilegedHelperTests(unittest.TestCase):
             {
                 "action": HelperAction.RUN_FLATPAK_SYSTEM_UPDATE.value,
                 "refs": ["app/org.kde.Krita/x86_64/stable"],
+                "expected_commits": {"app/org.kde.Krita/x86_64/stable": "a" * 64},
                 "expected_versions": {
                     "app/org.kde.Krita/x86_64/stable": "5.2.0"
                 },
@@ -603,6 +604,17 @@ class PrivilegedHelperTests(unittest.TestCase):
 
         self.assertEqual(request.action, HelperAction.RUN_FLATPAK_SYSTEM_UPDATE)
         self.assertEqual(request.refs, ["app/org.kde.Krita/x86_64/stable"])
+
+    def test_flatpak_helper_rejects_missing_or_abbreviated_app_commit(self) -> None:
+        ref = "app/org.example.Editor/x86_64/stable"
+        for commits in ({}, {ref: "a" * 12}, {ref: "x" * 64}):
+            with self.assertRaises(HelperValidationError):
+                privileged_helper.validate_request({
+                    "action": HelperAction.RUN_FLATPAK_SYSTEM_UPDATE.value,
+                    "refs": [ref],
+                    "expected_versions": {ref: "1.0"},
+                    "expected_commits": commits,
+                })
 
     def test_validate_request_rejects_option_like_flatpak_refs(self) -> None:
         with self.assertRaises(HelperValidationError):
@@ -1168,6 +1180,7 @@ class PrivilegedHelperTests(unittest.TestCase):
             exit_code = privileged_updates.run_flatpak_system_update(
                 ["app/org.kde.Krita/x86_64/stable"],
                 {"app/org.kde.Krita/x86_64/stable": "5.2.0"},
+                expected_commits={"app/org.kde.Krita/x86_64/stable": "a" * 64},
                 emit_event=lambda *_args, **_kwargs: None,
                 emit_log=lambda _message: None,
             )
@@ -1175,6 +1188,7 @@ class PrivilegedHelperTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         update_command = next(command for command in commands if "update" in command)
         self.assertIn("--assumeyes", update_command)
+        self.assertIn("--commit=" + "a" * 64, update_command)
         self.assertEqual(
             update_command[-2:], ["--", "app/org.kde.Krita/x86_64/stable"]
         )
@@ -1199,6 +1213,7 @@ class PrivilegedHelperTests(unittest.TestCase):
             exit_code = privileged_updates.run_flatpak_system_update(
                 [runtime_ref],
                 {runtime_ref: "49"},
+                expected_commits={},
                 emit_event=lambda *_args, **_kwargs: None,
                 emit_log=lambda _message: None,
             )
@@ -1226,6 +1241,7 @@ class PrivilegedHelperTests(unittest.TestCase):
             exit_code = privileged_updates.run_flatpak_system_update(
                 ["app/org.kde.Krita/x86_64/stable"],
                 {"app/org.kde.Krita/x86_64/stable": "5.2.0"},
+                expected_commits={"app/org.kde.Krita/x86_64/stable": "a" * 64},
                 emit_event=lambda event, **payload: events.append((event, payload)),
                 emit_log=lambda _message: None,
             )

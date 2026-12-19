@@ -18,6 +18,7 @@ from archupdater.application.use_cases import (
 from archupdater.domain.optional_sources import OptionalSourcesSnapshot
 from archupdater.infrastructure.widget_match_cache import WidgetMatchCache
 from archupdater.services.arch_news import ArchNewsService
+from archupdater.services.arch_security import ArchSecurityService
 from archupdater.services.aur import AurUpdateService
 from archupdater.services.command_runner import CommandRunner
 from archupdater.services.firmware import FirmwareUpdateService
@@ -51,6 +52,7 @@ class ApplicationContainer:
     plasma_shell: PlasmaShellService = field(init=False)
     optional_sources: OptionalSourcesService = field(init=False)
     arch_news: ArchNewsService = field(init=False)
+    arch_security: ArchSecurityService = field(init=False)
     preflight: UpdatePreflightService = field(init=False)
 
     def __post_init__(self) -> None:
@@ -75,6 +77,7 @@ class ApplicationContainer:
             aur_enabled_setter=self.aur_enabled_setter,
         )
         self.arch_news = ArchNewsService()
+        self.arch_security = ArchSecurityService()
 
         def preflight_translate(text: str) -> str:
             return QCoreApplication.translate("UpdatePreflightService", text)
@@ -91,6 +94,7 @@ class ApplicationContainer:
                 source_registry_provider=self.source_backend_registry,
                 arch_news_provider=self.arch_news,
                 optional_sources_provider=self.optional_sources_snapshot,
+                security_advisory_provider=self.arch_security,
             ),
             installation_use_case=PrepareUpdateInstallation(
                 source_registry_provider=self.source_backend_registry,

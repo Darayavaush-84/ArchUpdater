@@ -84,6 +84,7 @@ class ValidatedHelperRequest:
     aur_review: AurPkgbuildReview | None = None
     expected_version: str = ""
     expected_versions: dict[str, str] = field(default_factory=dict)
+    expected_commits: dict[str, str] = field(default_factory=dict)
 
 
 def emit_event(event_type: HelperEventType, **payload: object) -> None:
@@ -162,7 +163,14 @@ def validate_request(
             payload.get("expected_versions"),
             key_pattern=re.compile(r"[A-Za-z0-9._/-]+"),
         )
-        if set(refs) != set(expected_versions):
+        commits = payload.get("expected_commits", {})
+        if (
+            set(refs) != set(expected_versions)
+            or not isinstance(commits, dict)
+            or set(commits) != {ref for ref in refs if not ref.startswith("runtime/")}
+            or any(not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
+                   for pin in commits.values())
+        ):
             raise HelperValidationError(
                 translate(
                     "PrivilegedHelper",
@@ -173,6 +181,7 @@ def validate_request(
             action=HelperAction.RUN_FLATPAK_SYSTEM_UPDATE,
             refs=refs,
             expected_versions=expected_versions,
+            expected_commits=commits,
         )
 
     if action == HelperAction.RUN_FLATPAK_SYSTEM_CLEANUP.value:
@@ -236,7 +245,7 @@ def _validate_request_fields(payload: dict[object, object], action: object) -> N
     if action == HelperAction.RUN_SYSTEM_UPDATE.value:
         allowed_fields.add("expected_versions")
     if action == HelperAction.RUN_FLATPAK_SYSTEM_UPDATE.value:
-        allowed_fields.update({"refs", "expected_versions"})
+        allowed_fields.update({"refs", "expected_versions", "expected_commits"})
     if action == HelperAction.RUN_FIRMWARE_UPDATE.value:
         allowed_fields.update({"device_id", "expected_version"})
     if action == HelperAction.INITIALIZE_UPDATE_SESSION.value:
@@ -502,6 +511,7 @@ def _execute_request(
         return run_flatpak_system_update(
             request.refs,
             request.expected_versions,
+            expected_commits=request.expected_commits,
             emit_event=emit_event,
             emit_log=emit_log,
         )

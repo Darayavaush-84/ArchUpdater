@@ -4,7 +4,7 @@ from dataclasses import replace
 from collections.abc import Callable
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QUrl, Slot
+from PySide6.QtCore import QEvent, QTimer, QUrl, Slot
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,7 +18,7 @@ from archupdater.infrastructure.app_releases import AppReleaseChecker, GITHUB_UR
 from archupdater.domain.check_results import UpdateCheckResult
 from archupdater.domain.enums import OperationState, UpdateSource
 from archupdater.domain.optional_sources import OptionalSourcesSnapshot
-from archupdater.domain.packages import PackageUpdate, UpdateCounters
+from archupdater.domain.packages import PackageUpdate, UpdateCounters, package_counter_snapshot
 from archupdater.domain.progress import UpdateProgressSnapshot
 from archupdater.domain.update_plan import UpdatePlan
 from archupdater.i18n.manager import TranslationManager
@@ -35,6 +35,7 @@ from archupdater.presentation.main_window.state import MainWindowState
 from archupdater.presentation.main_window.update_flow import MainWindowUpdateFlowCoordinator
 from archupdater.presentation.main_window.logic import source_texts, update_status_messages
 from archupdater.presentation.package_details_presenter import PackageDetailsPresenter
+from archupdater.presentation.package_notices import release_hold_text
 from archupdater.presentation.self_update_dialog import SelfUpdateDialog
 from archupdater.presentation.plasma_restart_coordinator import PlasmaRestartCoordinator
 from archupdater.presentation.preflight_coordinator import UpdatePreflightCoordinator
@@ -134,6 +135,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self._allow_close = False
+        self._exiting_for_restart = False
         self._background_behavior = BackgroundBehaviorController(
             settings=self._settings,
             autostart_service=self._autostart_service,
@@ -230,6 +232,8 @@ class MainWindow(QMainWindow):
             apply_background_behavior_settings=self._apply_background_behavior_settings,
             start_check_updates=self._flow_coordinator.start_check_updates,
             translate=self.tr,
+            restart_application=self.restart_application,
+            is_update_running=self._update_controller.is_update_running,
         ).open()
 
     def begin_check_ui(self) -> None:
@@ -295,7 +299,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _handle_question_request(self, payload: object) -> None:
-        self._progress_presenter.handle_question_request(payload)
+        self._progress_presenter.handle_question_request(payload, self.active_update_packages())
 
     @Slot(object)
     def _handle_aur_update_skipped(self, payload: object) -> None:
@@ -324,6 +328,39 @@ class MainWindow(QMainWindow):
             ]
             self._refresh_package_updates_view()
             self._update_selection_actions()
+
+    def _confirm_install_now(self, package: PackageUpdate) -> bool:
+        hold = package.release_hold
+        if hold is None:
+            return True
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle(self.tr("Install Now?"))
+        dialog.setText(
+            self.tr("Install {package} now instead of waiting?").format(package=package.name)
+        )
+        dialog.setInformativeText(
+            "\n\n".join(
+                (
+                    release_hold_text(hold),
+                    self.tr(
+                        "Waiting gives other people time to notice and remove harmful uploads. "
+                        "Install now only if you need this update urgently and trust its source."
+                    ),
+                )
+            )
+        )
+        install_button = dialog.addButton(self.tr("Install Now"), QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel_button)
+        dialog.exec()
+        if dialog.clickedButton() is not install_button:
+            return False
+        QTimer.singleShot(
+            0,
+            lambda: self.header_widget.set_counters(package_counter_snapshot(self._state.packages)),
+        )
+        return True
 
     @Slot(str, bool)
     def _on_package_selection_changed(self, _package_id: str, _selected: bool) -> None:
@@ -610,6 +647,15 @@ class MainWindow(QMainWindow):
         self._allow_close = True
         QApplication.instance().quit()
 
+    def prepare_exit_for_restart(self) -> None:
+        """Let the next quit close the window even with a tray icon or a running check.
+
+        A replacement process is already starting, so this instance must not stay
+        open in the tray. Callers never restart during an update session.
+        """
+        self._allow_close = True
+        self._exiting_for_restart = True
+
     def _show_busy_exit_warning(self) -> None:
         QMessageBox.warning(
             self,
@@ -719,7 +765,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
-        if self._update_controller.is_busy():
+        if self._update_controller.is_busy() and not self._exiting_for_restart:
             self._allow_close = False
             self._show_busy_exit_warning()
             event.ignore()

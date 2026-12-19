@@ -8,7 +8,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from archupdater.domain.process_result import CommandProcessResult
-from archupdater.process_lifecycle import arm_parent_death_signal
+from archupdater.process_lifecycle import supervised_command
 
 
 class BatchProcessRunner:
@@ -48,13 +48,12 @@ class BatchProcessRunner:
             if extra_env:
                 env.update(extra_env)
             process = subprocess.Popen(
-                command,
+                supervised_command(command),
                 stdin=subprocess.DEVNULL,
                 stdout=slave_fd,
                 stderr=subprocess.STDOUT,
                 env=env,
                 start_new_session=True,
-                preexec_fn=arm_parent_death_signal,
             )
         except OSError as exc:
             for file_descriptor in (master_fd, slave_fd):

@@ -58,4 +58,5 @@ class ExecutionGateway:
                 result.return_code,
                 result.output,
             ),
+            payload={"return_code": result.return_code},
         )

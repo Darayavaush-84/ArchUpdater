@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import (
     QColor,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from archupdater.domain.enums import UpdateSource
 from archupdater.domain.packages import PackageUpdate
+from archupdater.domain.security_advisories import has_urgent_advisory
 from archupdater.application.update_sources.descriptors import source_descriptors
 from archupdater.presentation.package_updates_view_model import (
     PackageUpdateRowView,
@@ -135,18 +138,19 @@ class VersionSplitDelegate(QStyledItemDelegate):
 
 
 class PackageNameBadgeDelegate(QStyledItemDelegate):
-    BLOCKED_ROLE = Qt.ItemDataRole.UserRole + 20
-    BLOCKED_REASON_ROLE = Qt.ItemDataRole.UserRole + 21
+    BADGES_ROLE = Qt.ItemDataRole.UserRole + 20
+    # Background, text and border colors, as (normal, selected) pairs.
+    BADGE_COLORS = {
+        "ignored": (("#f0c97a", "#2f2410", "#c08d2f"), ("#d0a248", "#2a1e08", "#c08d2f")),
+        "security": (("#f6b4ae", "#4a0f0a", "#d0584d"), ("#e7867c", "#3a0b07", "#d0584d")),
+        "permissions": (("#c9c2f5", "#231a52", "#7b6ad6"), ("#a99ded", "#1b1342", "#7b6ad6")),
+        "waiting": (("#b9d7f3", "#0f2d4a", "#5b93c7"), ("#93bfe8", "#0b233b", "#5b93c7")),
+    }
 
     def paint(self, painter: QPainter, option, index) -> None:  # type: ignore[override]
-        blocked = bool(index.data(self.BLOCKED_ROLE))
-        if not blocked:
-            super().paint(painter, option, index)
-            self._paint_selection_checkbox(painter, option, index)
-            return
-
+        badges = index.data(self.BADGES_ROLE) or ()
         style = option.widget.style() if option.widget is not None else None
-        if style is None:
+        if not badges or style is None:
             super().paint(painter, option, index)
             self._paint_selection_checkbox(painter, option, index)
             return
@@ -162,18 +166,21 @@ class PackageNameBadgeDelegate(QStyledItemDelegate):
             QStyle.SubElement.SE_ItemViewItemText,
             opt,
             option.widget,
-        ).adjusted(0, 0, 0, 0)
+        )
         painter.setClipRect(text_rect)
 
         metrics = painter.fontMetrics()
-        badge_text = self.tr("Ignored")
         badge_padding_x = 7
         badge_padding_y = 3
         gap = 10
-        badge_text_width = metrics.horizontalAdvance(badge_text)
-        badge_width = badge_text_width + (badge_padding_x * 2)
+        badge_gap = 6
         badge_height = metrics.height() + (badge_padding_y * 2)
-        available_width = max(0, text_rect.width() - badge_width - gap)
+        badge_widths = [
+            metrics.horizontalAdvance(badge_text) + (badge_padding_x * 2)
+            for _kind, badge_text in badges
+        ]
+        badges_width = sum(badge_widths) + badge_gap * (len(badge_widths) - 1)
+        available_width = max(0, text_rect.width() - badges_width - gap)
         package_text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, available_width)
 
         selected = bool(opt.state & QStyle.StateFlag.State_Selected)
@@ -181,10 +188,6 @@ class PackageNameBadgeDelegate(QStyledItemDelegate):
         text_color = palette.color(
             QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
         )
-        badge_bg = QColor("#d0a248") if selected else QColor("#f0c97a")
-        badge_fg = QColor("#2f2410") if not selected else QColor("#2a1e08")
-        badge_border = QColor("#c08d2f")
-
         baseline = text_rect.top() + ((text_rect.height() + metrics.ascent() - metrics.descent()) // 2)
         x = text_rect.left()
 
@@ -193,20 +196,25 @@ class PackageNameBadgeDelegate(QStyledItemDelegate):
         x += min(metrics.horizontalAdvance(package_text), available_width) + gap
 
         badge_top = text_rect.top() + max(0, (text_rect.height() - badge_height) // 2)
-        badge_rect = text_rect.adjusted(x - text_rect.left(), badge_top - text_rect.top(), 0, 0)
-        badge_rect.setWidth(badge_width)
-        badge_rect.setHeight(badge_height)
-
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(badge_border))
-        painter.setBrush(badge_bg)
-        painter.drawRoundedRect(badge_rect, 9, 9)
-        painter.setPen(badge_fg)
-        painter.drawText(
-            badge_rect.adjusted(badge_padding_x, badge_padding_y, -badge_padding_x, -badge_padding_y),
-            Qt.AlignmentFlag.AlignCenter,
-            badge_text,
-        )
+        for (kind, badge_text), badge_width in zip(badges, badge_widths):
+            normal, highlighted = self.BADGE_COLORS.get(kind, self.BADGE_COLORS["ignored"])
+            background, foreground, border = highlighted if selected else normal
+            badge_rect = text_rect.adjusted(x - text_rect.left(), badge_top - text_rect.top(), 0, 0)
+            badge_rect.setWidth(badge_width)
+            badge_rect.setHeight(badge_height)
+            painter.setPen(QPen(QColor(border)))
+            painter.setBrush(QColor(background))
+            painter.drawRoundedRect(badge_rect, 9, 9)
+            painter.setPen(QColor(foreground))
+            painter.drawText(
+                badge_rect.adjusted(
+                    badge_padding_x, badge_padding_y, -badge_padding_x, -badge_padding_y
+                ),
+                Qt.AlignmentFlag.AlignCenter,
+                badge_text,
+            )
+            x += badge_width + badge_gap
         painter.restore()
         self._paint_selection_checkbox(painter, option, index)
 
@@ -392,6 +400,10 @@ class PackageUpdatesWidget(QFrame):
         self._active_source_filter: UpdateSource | None = None
         self._has_ignored_system_updates = False
         self._has_skipped_aur_updates = False
+        self._has_urgent_security_fixes = False
+        self.confirm_install_now: Callable[[PackageUpdate], bool] | None = None
+        self._source_texts: dict[UpdateSource, str] = {}
+        self._system_tooltip = ""
         self._icon_resolver = icon_resolver or PackageIconResolver()
         self._animation: QMovie | None = None
         self._animation_name = ""
@@ -445,12 +457,20 @@ class PackageUpdatesWidget(QFrame):
         layout.addWidget(self.ignored_note_label)
 
         self.aur_skipped_note_label = QLabel(
-            self.tr("Some AUR updates were skipped after PKGBUILD review was cancelled.")
+            self.tr("Some AUR updates were skipped. Select one to see why.")
         )
         self.aur_skipped_note_label.setObjectName("mutedText")
         self.aur_skipped_note_label.setWordWrap(True)
         self.aur_skipped_note_label.hide()
         layout.addWidget(self.aur_skipped_note_label)
+
+        self.security_note_label = QLabel(
+            self.tr("Some updates fix security problems. Updating soon is recommended.")
+        )
+        self.security_note_label.setObjectName("warningText")
+        self.security_note_label.setWordWrap(True)
+        self.security_note_label.hide()
+        layout.addWidget(self.security_note_label)
 
         self.check_warnings_label = QLabel()
         self.check_warnings_label.setObjectName("warningText")
@@ -500,6 +520,8 @@ class PackageUpdatesWidget(QFrame):
         system_tooltip: str,
     ) -> None:
         self._is_populating = True
+        self._source_texts = dict(source_texts)
+        self._system_tooltip = system_tooltip
         for control in (
             self.search_icon_label, self.search_input,
             self.select_visible_button, self.deselect_visible_button,
@@ -531,11 +553,10 @@ class PackageUpdatesWidget(QFrame):
             item = PackageUpdateTreeItem([row.name, row.source_text, row.version_text])
             self._items_by_id[row.package_id] = item
             item.setIcon(0, self._icon_for_package(package))
-            item.setData(0, PackageNameBadgeDelegate.BLOCKED_ROLE, row.blocked_by_config)
             item.setData(
                 0,
-                PackageNameBadgeDelegate.BLOCKED_REASON_ROLE,
-                row.blocked_reason,
+                PackageNameBadgeDelegate.BADGES_ROLE,
+                tuple((badge.kind, badge.text) for badge in row.badges),
             )
             item.setData(2, VersionSplitDelegate.OLD_VERSION_ROLE, row.current_version)
             item.setData(2, VersionSplitDelegate.NEW_VERSION_ROLE, row.new_version)
@@ -560,6 +581,9 @@ class PackageUpdatesWidget(QFrame):
 
         self._has_ignored_system_updates = ignored_count > 0
         self._has_skipped_aur_updates = skipped_aur_count > 0
+        self._has_urgent_security_fixes = any(
+            has_urgent_advisory(package.security_advisories) for package in packages
+        )
         self._sync_note_labels()
 
         self._is_populating = False
@@ -614,6 +638,7 @@ class PackageUpdatesWidget(QFrame):
         self._items_by_id = {}
         self._has_ignored_system_updates = False
         self._has_skipped_aur_updates = False
+        self._has_urgent_security_fixes = False
         self.tree.clear()
         self.content_stack.setCurrentWidget(self.tree)
         self.set_check_warnings_text("")
@@ -784,6 +809,9 @@ class PackageUpdatesWidget(QFrame):
             return
 
         next_selected = item.checkState(0) == Qt.CheckState.Checked
+        if next_selected and package.held_back and not self._confirm_install_now(package):
+            self._set_item_check_state(item, Qt.CheckState.Unchecked)
+            return
         if package.selection_locked:
             self._set_item_check_state(
                 item,
@@ -835,6 +863,8 @@ class PackageUpdatesWidget(QFrame):
             package = self._packages_by_id.get(package_id)
             if package is None or package.selection_locked:
                 continue
+            if selected and package.held_back:
+                continue
             if package.source is UpdateSource.SYSTEM:
                 if not system_updates_handled:
                     self._set_system_packages_selected(selected)
@@ -869,6 +899,40 @@ class PackageUpdatesWidget(QFrame):
             return
         package.selected = selected
         self.package_selection_changed.emit(package.id, selected)
+
+    def _confirm_install_now(self, package: PackageUpdate) -> bool:
+        if self.confirm_install_now is None or not self.confirm_install_now(package):
+            return False
+        package.release_hold_overridden = True
+        self.refresh_package_row(package)
+        return True
+
+    def request_install_now(self, package: PackageUpdate) -> None:
+        current = self._packages_by_id.get(package.id)
+        if current is None or not current.held_back or not self._confirm_install_now(current):
+            return
+        if not current.selection_locked:
+            self._set_package_selected(current, True)
+
+    def refresh_package_row(self, package: PackageUpdate) -> None:
+        item = self._items_by_id.get(package.id)
+        if item is None:
+            return
+        row = build_package_update_row_view(
+            package,
+            source_text=self._source_texts.get(package.source, item.text(1)),
+            system_tooltip=self._system_tooltip,
+            translate=self.tr,
+        )
+        self._rows_by_id[package.id] = row
+        item.setData(
+            0,
+            PackageNameBadgeDelegate.BADGES_ROLE,
+            tuple((badge.kind, badge.text) for badge in row.badges),
+        )
+        self.tree.viewport().update()
+        if self.tree.currentItem() is item:
+            self.current_package_changed.emit(package)
 
     def _set_item_check_state(self, item: QTreeWidgetItem, state: Qt.CheckState) -> None:
         self._is_adjusting_checks = True
@@ -920,6 +984,10 @@ class PackageUpdatesWidget(QFrame):
 
     def _sync_note_labels(self) -> None:
         self.ignored_note_label.setVisible(self._has_ignored_system_updates)
+        self.security_note_label.setVisible(
+            self._has_urgent_security_fixes
+            and self._active_source_filter in {None, UpdateSource.SYSTEM}
+        )
         self.aur_skipped_note_label.setVisible(
             self._has_skipped_aur_updates
             and self._active_source_filter in {None, UpdateSource.AUR}

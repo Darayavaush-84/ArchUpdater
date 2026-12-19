@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from archupdater.application.helper_protocol import HelperEventType, HelperText, translate
-from archupdater.process_lifecycle import arm_parent_death_signal
+from archupdater.process_lifecycle import supervised_command
 
 
 EmitEvent = Callable[..., None]
@@ -79,7 +79,6 @@ def stream_subprocess(
     emit_log: EmitLog,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-    preexec_fn: Callable[[], None] | None = None,
     start_new_session: bool = False,
     timeout_seconds: float | None = None,
     survive_parent_exit: bool = False,
@@ -87,7 +86,7 @@ def stream_subprocess(
 ) -> tuple[int, list[str]]:
     with _CommandConnection(survive_parent_exit) as connection:
         return _stream_subprocess(
-            command, emit_log=emit_log, cwd=cwd, env=env, preexec_fn=preexec_fn,
+            command, emit_log=emit_log, cwd=cwd, env=env,
             start_new_session=start_new_session, timeout_seconds=timeout_seconds,
             survive_parent_exit=survive_parent_exit, input_handler=input_handler,
             connection=connection,
@@ -100,7 +99,6 @@ def _stream_subprocess(
     emit_log: EmitLog,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-    preexec_fn: Callable[[], None] | None = None,
     start_new_session: bool = False,
     timeout_seconds: float | None = None,
     survive_parent_exit: bool = False,
@@ -123,21 +121,14 @@ def _stream_subprocess(
         master_fd, slave_fd = pty.openpty()
         _set_terminal_size(slave_fd)
 
-        def child_setup() -> None:
-            if not survive_parent_exit:
-                arm_parent_death_signal(signal.SIGTERM)
-            if preexec_fn is not None:
-                preexec_fn()
-
         proc = subprocess.Popen(
-            command,
+            command if survive_parent_exit else supervised_command(command),
             cwd=cwd,
             env=env,
             stdin=subprocess.PIPE if input_handler is not None else subprocess.DEVNULL,
             stdout=slave_fd,
             stderr=subprocess.STDOUT,
             close_fds=True,
-            preexec_fn=child_setup,
             start_new_session=start_new_session,
         )
     except OSError:

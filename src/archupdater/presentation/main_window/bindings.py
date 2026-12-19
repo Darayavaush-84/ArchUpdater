@@ -18,6 +18,10 @@ def connect_main_window_signals(window: Any) -> None:
         window._on_package_selection_changed
     )
     window.header_widget.source_filter_changed.connect(window._on_source_filter_changed)
+    window.details_panel.install_now_requested.connect(
+        window.package_updates_widget.request_install_now
+    )
+    window.package_updates_widget.confirm_install_now = window._confirm_install_now
 
     window._update_controller.check_succeeded.connect(
         window._flow_coordinator.handle_check_success

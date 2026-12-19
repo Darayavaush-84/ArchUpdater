@@ -30,11 +30,17 @@ class UpdatePlanItem:
     expected_version: str | None = None
     current_version: str | None = None
     dynamic_version: bool = False
+    aur_last_modified: int | None = None
+    aur_release_delay_hours: int | None = None
+    flatpak_commit: str | None = None
 
     @classmethod
     def from_package(cls, package: PackageUpdate) -> UpdatePlanItem:
         metadata = package.source_metadata
         if isinstance(metadata, AurPackageMetadata):
+            delay_hours: int | None = None
+            if not metadata.dynamic_version and metadata.release_delay_hours:
+                delay_hours = 0 if package.release_hold_overridden else metadata.release_delay_hours
             return cls(
                 source=package.source,
                 target_id=package.target_id,
@@ -43,12 +49,17 @@ class UpdatePlanItem:
                 expected_version=package.new_version,
                 current_version=package.current_version,
                 dynamic_version=metadata.dynamic_version,
+                aur_last_modified=(
+                    metadata.last_modified_timestamp if delay_hours is not None else None
+                ),
+                aur_release_delay_hours=delay_hours,
             )
         if isinstance(metadata, FlatpakPackageMetadata):
             return cls(
                 source=package.source,
                 target_id=package.target_id,
                 installation_scope=metadata.installation_scope or "system",
+                flatpak_commit=metadata.reviewed_commit,
                 expected_version=package.new_version,
             )
         if isinstance(metadata, PlasmaWidgetPackageMetadata):

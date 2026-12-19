@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+import subprocess
+from unittest.mock import patch
 import time
 import unittest
 from pathlib import Path
@@ -11,6 +13,12 @@ from archupdater.services.command_runner import CommandRunner
 
 
 class CommandRunnerTests(unittest.TestCase):
+    def test_supervision_runs_in_a_fresh_interpreter_without_a_fork_callback(self) -> None:
+        with patch("archupdater.services.command_runner.subprocess.Popen", wraps=subprocess.Popen) as popen:
+            result = CommandRunner().run([sys.executable, "-c", "print('ready')"])
+        self.assertNotIn("preexec_fn", popen.call_args.kwargs)
+        self.assertEqual(result.stdout.strip(), "ready")
+
     def test_run_returns_timeout_log_entry(self) -> None:
         runner = CommandRunner(default_timeout_seconds=0.01)
 

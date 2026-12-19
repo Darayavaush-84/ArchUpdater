@@ -160,7 +160,7 @@ PY
 }
 
 ensure_system_dependencies() {
-    local required_packages=(git python pacman-contrib fakeroot polkit qt6-svg qt6-imageformats github-cli)
+    local required_packages=(git python pyside6 python-packaging python-gobject pacman-contrib fakeroot polkit qt6-svg qt6-imageformats github-cli)
     local missing_packages=()
     local package
 
@@ -348,17 +348,20 @@ FINAL_RELEASE="${RELEASES_DIR}/${PACKAGE_VERSION}-${release_suffix}"
 install -d -o root -g root -m 0755 "${FINAL_RELEASE}"
 STAGING_RELEASE="${FINAL_RELEASE}"
 STAGING_VENV="${STAGING_RELEASE}/venv"
-python3 -m venv --system-site-packages "${STAGING_VENV}"
+/usr/bin/python3 -m venv --symlinks --system-site-packages "${STAGING_VENV}"
 prepare_clean_source_tree
 "${STAGING_VENV}/bin/pip" install --upgrade "${SOURCE_BUILD_DIR}"
-"${STAGING_VENV}/bin/python" - "${PACKAGE_VERSION}" <<'PY'
+"${STAGING_VENV}/bin/python" -I - "${PACKAGE_VERSION}" <<'PY'
 import sys
 import archupdater
+from pathlib import Path
+from archupdater.helper.self_update import expose_application
 
 if archupdater.__version__ != sys.argv[1]:
     raise SystemExit(
         f"Installed version mismatch: expected {sys.argv[1]}, found {archupdater.__version__}"
     )
+expose_application(Path(sys.prefix).parent, sys.argv[1])
 PY
 for entrypoint in archupdater archupdater-helper archupdater-self-update; do
     [[ -x "${STAGING_VENV}/bin/${entrypoint}" ]] || {
@@ -379,11 +382,28 @@ stop_running_archupdater
 next_link="${INSTALL_ROOT}/.current-${release_suffix}"
 
 app_launcher_tmp="$(mktemp "${SYSTEM_BIN_DIR}/.archupdater.XXXXXXXX")"
+# Keep the desktop process named archupdater for the install/uninstall checks.
+# Linux shebangs cannot contain spaces or exceed the kernel line limit.
+app_python="${CURRENT_LINK}/venv/bin/python"
+if [[ "${app_python}" != *[[:space:]]* && ${#app_python} -lt 240 ]]; then
+cat > "${app_launcher_tmp}" <<EOF
+#!${app_python} -I
+import os
+import sys
+
+os.environ.pop("PYTHONPATH", None)
+os.environ.pop("PYTHONHOME", None)
+sys.path.insert(0, sys.prefix + "/app")
+from archupdater.app import main
+sys.exit(main())
+EOF
+else
 cat > "${app_launcher_tmp}" <<EOF
 #!/usr/bin/env bash
 unset PYTHONPATH PYTHONHOME
-exec "${CURRENT_LINK}/venv/bin/archupdater" "\$@"
+exec "${CURRENT_LINK}/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.prefix + "/app"); from archupdater.app import main; sys.exit(main())' "\$@"
 EOF
+fi
 install_executable_text "${APP_LAUNCHER}" "${app_launcher_tmp}"
 
 helper_wrapper_tmp="$(mktemp "${HELPER_DIR}/.archupdater-helper.XXXXXXXX")"
@@ -391,7 +411,7 @@ cat > "${helper_wrapper_tmp}" <<EOF
 #!/usr/bin/env bash
 unset PYTHONPATH PYTHONHOME
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-exec "${CURRENT_LINK}/venv/bin/archupdater-helper" "\$@"
+exec "${CURRENT_LINK}/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.prefix + "/app"); from archupdater.helper.privileged_helper import main; sys.exit(main())' "\$@"
 EOF
 install_executable_text "${HELPER_WRAPPER}" "${helper_wrapper_tmp}"
 
@@ -400,7 +420,7 @@ cat > "${self_update_tmp}" <<EOF
 #!/bin/bash
 unset PYTHONPATH PYTHONHOME
 export PATH="/usr/bin:/bin"
-exec "${CURRENT_LINK}/venv/bin/python" -I -m archupdater.helper.self_update "\$@"
+exec "${CURRENT_LINK}/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.prefix + "/app"); from archupdater.helper.self_update import main; sys.exit(main())' "\$@"
 EOF
 install_executable_text "${SELF_UPDATE_WRAPPER}" "${self_update_tmp}"
 

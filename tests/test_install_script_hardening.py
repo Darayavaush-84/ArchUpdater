@@ -42,6 +42,11 @@ class InstallScriptHardeningTests(unittest.TestCase):
         self.assertIn("unset PYTHONPATH PYTHONHOME", self.script)
         self.assertIn('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', self.script)
 
+    def test_all_launchers_use_the_minor_independent_app_path(self) -> None:
+        self.assertIn("expose_application(Path(sys.prefix).parent, sys.argv[1])", self.script)
+        self.assertIn("#!${app_python} -I", self.script)
+        self.assertEqual(self.script.count('sys.path.insert(0, sys.prefix + "/app")'), 4)
+
     def test_installer_rejects_broad_or_user_controlled_install_roots(self) -> None:
         self.assertIn("validate_install_root", self.script)
         self.assertIn("realpath -m", self.script)

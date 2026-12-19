@@ -11,6 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from archupdater.services.pacman import PacmanUpdateService
+from archupdater.presentation.pacman_confirmation import removal_question, transaction_summary
 from archupdater.batch.privileged_helper import BatchPrivilegedHelperInvoker
 from archupdater.helper.actions.common import stream_subprocess
 from archupdater.helper.actions.pacman_prompts import PacmanPromptHandler
@@ -29,6 +31,79 @@ class PacmanTransactionTests(unittest.TestCase):
         for line in lines:
             preview.observe(line)
         return preview
+
+    def _reviewed_packages(self):
+        service = PacmanUpdateService(Mock())
+        packages, _ = service._parse_update_output("godot-mono 4.7.2-2.1 -> 4.8-1.1")
+        service._apply_remote_metadata(packages, (
+            "Repository : cachyos-extra-znver4\nName : godot-mono\nVersion : 4.8-1.1\n"
+            "Depends On : sdl3  recastnavigation>=1.6\n\n"
+            "Repository : extra\nName : godot-mono\nVersion : 4.8-1\nDepends On : other\n"
+        ))
+        return packages
+
+    def test_new_godot_dependency_is_informational_and_still_needs_approval(self):
+        packages = self._reviewed_packages()
+        lines = [
+            f'{"Package (2)":43}{"Old Version":26}{"New Version":26}Net Change  Download Size',
+            f'{"cachyos-extra-znver4/godot-mono":43}{"4.7.2-2.1":26}{"4.8-1.1":26}-24.30 MiB      76.24 MiB',
+            f'{"cachyos-extra-znver4/recastnavigation":43}{"":26}{"1.6.0-3.1":26}  1.82 MiB       0.59 MiB',
+        ]
+        details = self.preview(lines).details()
+        icon, text, summary = transaction_summary(details, packages)
+        self.assertEqual(icon, QMessageBox.Icon.Information)
+        self.assertIn("new dependency", text)
+        self.assertIn("Required by godot-mono", summary)
+        self.assertIn("recastnavigation 1.6.0-3.1", summary)
+        self.assertRegex(summary, r"1[.,]82 MiB")
+        self.assertNotIn("0.59", summary)
+        for button in (QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes):
+            answers = []
+            with patch.object(QMessageBox, "exec", return_value=button):
+                handle_question_request(
+                    parent=None, packages=packages,
+                    payload={"question_type": "pacman_confirmation", "question_id": "id",
+                             "message": "Transaction changed", "details": details},
+                    submit_response=lambda _, answer: answers.append(answer),
+                    cancel_question=lambda _: self.fail("unexpected cancellation"),
+                )
+            self.assertEqual(answers, [button == QMessageBox.StandardButton.Yes])
+
+        for modified in (details.replace("4.8-1.1", "4.8-1.2"),
+                         details.replace("cachyos-extra-znver4/godot", "other-repo-znver4XXX/godot"),
+                         details.replace("recastnavigation", "other-new-package")):
+            icon, _, summary = transaction_summary(modified, packages)
+            self.assertEqual(icon, QMessageBox.Icon.Warning)
+            self.assertNotIn("Required by", summary)
+
+    def test_changed_versions_and_removals_are_distinct_from_missing_updates(self):
+        packages = self._reviewed_packages()
+        details = "Packages (2) godot-mono-4.9-1  old-lib-1.2-1 [removal]"
+        icon, text, summary = transaction_summary(details, packages)
+        self.assertEqual(icon, QMessageBox.Icon.Warning)
+        self.assertIn("remove", text)
+        self.assertIn("godot-mono    4.8-1.1 → 4.9-1", summary)
+        self.assertIn("Remove old-lib 1.2-1", summary)
+        self.assertIsNone(self.preview([details]).versions())
+        _, _, summary = transaction_summary("Packages (1) other-1-1", packages)
+        self.assertIn("godot-mono is no longer", summary)
+        self.assertNotIn("Remove", summary)
+
+    def test_replacement_and_conflict_prompts_keep_the_exact_names(self):
+        replace = "Replace old-lib with extra/new-lib?"
+        self.assertEqual(removal_question(replace), replace)
+        conflict = "app-1:2.0-1 and other-1-2 are in conflict. Remove other?"
+        self.assertEqual(removal_question(conflict), "app-1:2.0-1 and other-1-2 conflict. Remove other?")
+        self.assertEqual(removal_question("More context. Remove old-lib?"), "More context. Remove old-lib?")
+        self.assertIsNone(removal_question("Import a key?"))
+
+    def test_incomplete_or_unrecognized_summary_never_claims_a_dependency(self):
+        icon, text, summary = transaction_summary(
+            "Packages (2) recastnavigation-1.6-1", self._reviewed_packages()
+        )
+        self.assertEqual(icon, QMessageBox.Icon.Warning)
+        self.assertIn("could not be verified", text)
+        self.assertFalse(summary)
 
     def test_wrapped_summary_includes_hyphenated_names_and_epoch_versions(self) -> None:
         preview = self.preview([

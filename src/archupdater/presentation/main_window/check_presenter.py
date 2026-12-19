@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 from PySide6.QtCore import QCoreApplication
 
+from archupdater.application.aur_release_holds import apply_release_holds
 from archupdater.domain.check_results import ArchNewsCheckState, UpdateCheckResult
 from archupdater.domain.enums import OperationState
-from archupdater.domain.packages import UpdateCounters
+from archupdater.domain.packages import UpdateCounters, package_counter_snapshot
 from archupdater.presentation.main_window.logic import (
     check_completion_message,
     source_texts,
@@ -61,6 +63,12 @@ class MainWindowCheckPresenter:
         self._state.check_warnings = list(result.warnings)
         window._apply_optional_sources_snapshot(window._load_optional_sources_snapshot())
         self._state.packages = [replace(package) for package in result.packages]
+        apply_release_holds(
+            self._state.packages,
+            delay_hours=window._background_behavior.load_app_settings().aur_release_delay_hours,
+            now=datetime.now(timezone.utc),
+            deselect_held=True,
+        )
         deleted_news_ids = window._state_cache.load_deleted_arch_news_ids()
         self._state.arch_news_state = result.arch_news_state
         if result.arch_news_state is ArchNewsCheckState.LOADED:
@@ -82,7 +90,7 @@ class MainWindowCheckPresenter:
         window.package_updates_widget.set_source_filter(self._state.active_source_filter)
         window.header_widget.set_active_source_filter(self._state.active_source_filter)
         window.header_widget.set_optional_sources_snapshot(window._optional_sources_snapshot)
-        window.header_widget.set_counters(result.counters)
+        window.header_widget.set_counters(package_counter_snapshot(self._state.packages))
         window.header_widget.set_system_status(
             system_status_summary(
                 result.actionable_count,

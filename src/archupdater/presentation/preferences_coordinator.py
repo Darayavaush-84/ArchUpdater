@@ -29,6 +29,8 @@ class PreferencesCoordinator:
         apply_background_behavior_settings: Callable[[AppSettings], None],
         start_check_updates: Callable[[], object],
         translate: Callable[[str], str],
+        restart_application: Callable[[], bool] | None = None,
+        is_update_running: Callable[[], bool] = lambda: False,
     ) -> None:
         self._parent = parent
         self._settings = settings
@@ -42,6 +44,8 @@ class PreferencesCoordinator:
         self._apply_background_behavior_settings = apply_background_behavior_settings
         self._start_check_updates = start_check_updates
         self._t = translate
+        self._restart_application = restart_application
+        self._is_update_running = is_update_running
 
     def open(self) -> None:
         current_settings = self._load_app_settings()
@@ -87,9 +91,55 @@ class PreferencesCoordinator:
                 "\n\n".join(messages),
             )
 
+        if selected_settings.language_preference != settings_after_optional_sources.language_preference:
+            if self._offer_restart(selected_settings.language_preference):
+                return
+
         if optional_sources_modified:
             self._start_check_updates()
 
+    def _offer_restart(self, language_preference: str) -> bool:
+        """Offer to restart in the new language; return True when restarting."""
+        effective_code = self._translation_manager.resolve_language(language_preference)
+        language = self._translation_manager.display_name(effective_code)
+        dialog = QMessageBox(self._parent)
+        dialog.setIcon(QMessageBox.Icon.Information)
+        dialog.setWindowTitle(self._t("Restart ArchUpdater?"))
+        dialog.setText(
+            self._t("ArchUpdater will use {language} after a restart.").format(language=language)
+        )
+        later_button = dialog.addButton(self._t("Later"), QMessageBox.ButtonRole.RejectRole)
+        restart_button = None
+        if self._restart_application is not None:
+            restart_button = dialog.addButton(
+                self._t("Restart Now"), QMessageBox.ButtonRole.AcceptRole
+            )
+            if self._is_update_running():
+                restart_button.setEnabled(False)
+                restart_button.setToolTip(
+                    self._t("Available when the running update has finished.")
+                )
+                dialog.setInformativeText(
+                    self._t("Restart ArchUpdater after the update has finished.")
+                )
+                dialog.setDefaultButton(later_button)
+            else:
+                dialog.setDefaultButton(restart_button)
+        else:
+            dialog.setInformativeText(self._t("Restart ArchUpdater to apply the new language."))
+        dialog.exec()
+        if restart_button is None or dialog.clickedButton() is not restart_button:
+            return False
+        if self._is_update_running():
+            return False
+        if self._restart_application is not None and self._restart_application():
+            return True
+        QMessageBox.warning(
+            self._parent,
+            self._t("Restart Failed"),
+            self._t("ArchUpdater could not restart. Close it and open it again to apply the new language."),
+        )
+        return False
     def _updated_settings(
         self,
         current_settings: AppSettings,
@@ -108,16 +158,6 @@ class PreferencesCoordinator:
         updated_settings: AppSettings,
     ) -> list[str]:
         messages: list[str] = []
-        if selected_settings.language_preference != current_settings.language_preference:
-            effective_code = self._translation_manager.resolve_language(
-                selected_settings.language_preference
-            )
-            messages.append(
-                self._t(
-                    "Language preference saved as {language}. Restart ArchUpdater to apply the new language."
-                ).format(language=self._translation_manager.display_name(effective_code))
-            )
-
         if selected_settings.start_on_login != current_settings.start_on_login:
             try:
                 self._autostart_service.set_enabled(selected_settings.start_on_login)

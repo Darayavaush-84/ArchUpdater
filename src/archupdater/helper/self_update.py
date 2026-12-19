@@ -65,8 +65,29 @@ def site_packages(release: Path) -> Path:
     )
 
 
+def expose_application(release: Path, version: str) -> None:
+    """Expose only the pure Python app across Python minor version changes."""
+    prefix = release / "venv"
+    # EnvBuilder can otherwise link a version-specific interpreter.
+    interpreter = prefix / "bin/python"
+    if interpreter.is_symlink():
+        stable = prefix / "bin/.stable-python"
+        stable.symlink_to("/usr/bin/python3")
+        os.replace(stable, interpreter)
+    runtime = prefix / "app"
+    runtime.mkdir(mode=0o755)
+    for name in ("archupdater", f"archupdater-{release_version(version)}.dist-info"):
+        target = site_packages(release) / name
+        (runtime / name).symlink_to(os.path.relpath(target, runtime))
+
+
+def _application_path(release: Path) -> Path:
+    runtime = release / "venv/app"
+    return runtime if runtime.is_dir() else site_packages(release)
+
+
 def installed_version(release: Path) -> str:
-    for distribution in importlib.metadata.distributions(path=[str(site_packages(release))]):
+    for distribution in importlib.metadata.distributions(path=[str(_application_path(release))]):
         if distribution.metadata["Name"] == "archupdater":
             return release_version(distribution.version)
     raise ValueError("The managed installation has no version metadata.")
@@ -128,9 +149,11 @@ class ManagedInstall:
             stage = Path(tempfile.mkdtemp(prefix=f"{version}-", dir=self.releases))
             committed = False
             try:
-                venv.EnvBuilder(with_pip=True, system_site_packages=True).create(stage / "venv")
+                venv.EnvBuilder(with_pip=True, system_site_packages=True, symlinks=True).create(stage / "venv")
                 destination = site_packages(stage)
-                for path in site_packages(current).iterdir():
+                # Do not copy extensions built for a different Python ABI.
+                dependencies = site_packages(current)
+                for path in dependencies.iterdir() if dependencies.is_dir() else ():
                     if (
                         path.name == "archupdater"
                         or path.name.startswith(("archupdater-", "pip-"))
@@ -158,6 +181,7 @@ class ManagedInstall:
                         str(sealed_wheel),
                     ]
                 )
+                expose_application(stage, version)
                 # The desktop user and the unprivileged smoke test must be able to read
                 # the new release.
                 stage.chmod(0o755)
@@ -237,12 +261,13 @@ class ManagedInstall:
                 "-c",
                 """
 import importlib.metadata as metadata
+import sys
+sys.path.insert(0, sys.prefix + "/app")
 import archupdater
 from packaging.requirements import Requirement
 from PySide6.QtWidgets import QApplication
 from archupdater.presentation.main_window import MainWindow
 from archupdater.helper import self_update
-import sys
 assert archupdater.__version__ == sys.argv[1]
 for raw in metadata.requires("archupdater") or []:
     dependency = Requirement(raw)

@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from PySide6.QtCore import QCoreApplication
+
 from archupdater.domain.enums import UpdateSource
 from archupdater.domain.package_metadata import FlatpakPackageMetadata, PlasmaWidgetPackageMetadata
 from archupdater.domain.packages import PackageUpdate
@@ -11,6 +13,12 @@ from archupdater.domain.kde_addons import kde_addon_type_label
 
 
 Translate = Callable[[str], str]
+
+
+@dataclass(frozen=True, slots=True)
+class PackageRowBadge:
+    kind: str
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +37,7 @@ class PackageUpdateRowView:
     skipped_by_pkgbuild_review: bool
     tooltip: str
     haystack: str
+    badges: tuple[PackageRowBadge, ...] = ()
 
 
 def build_package_update_row_view(
@@ -46,6 +55,7 @@ def build_package_update_row_view(
         tooltip = system_tooltip
     if package.skipped_by_pkgbuild_review:
         tooltip = package.selection_lock_reason or tooltip
+    badges = package_row_badges(package)
 
     display_source_text = source_text
     addon_type = ""
@@ -89,7 +99,21 @@ def build_package_update_row_view(
         skipped_by_pkgbuild_review=package.skipped_by_pkgbuild_review,
         tooltip=tooltip,
         haystack=haystack,
+        badges=badges,
     )
+
+
+def package_row_badges(package: PackageUpdate) -> tuple[PackageRowBadge, ...]:
+    badges: list[PackageRowBadge] = []
+    if package.blocked_by_config:
+        badges.append(PackageRowBadge("ignored", QCoreApplication.translate("PackageUpdatesWidget", "Ignored")))
+    if package.security_advisories:
+        badges.append(PackageRowBadge("security", QCoreApplication.translate("PackageUpdatesWidget", "Security fix")))
+    if package.added_permissions:
+        badges.append(PackageRowBadge("permissions", QCoreApplication.translate("PackageUpdatesWidget", "New permissions")))
+    if package.held_back:
+        badges.append(PackageRowBadge("waiting", QCoreApplication.translate("PackageUpdatesWidget", "Waiting")))
+    return tuple(badges)
 
 
 def package_matches_filter(

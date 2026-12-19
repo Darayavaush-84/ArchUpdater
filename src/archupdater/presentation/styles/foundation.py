@@ -1,10 +1,63 @@
 from __future__ import annotations
 
+from PySide6.QtGui import QColor
+
 from .palette import ThemeColors, mix_colors
 
 
+NOTICE_BASE_COLORS = {
+    "security": "#d0584d",
+    "permissions": "#7b6ad6",
+    "waiting": "#4f8cc9",
+}
+REVIEW_OUTCOME_COLORS = {
+    "routine": "#2f9e5b",
+    "worth_a_look": "#4f8cc9",
+    "caution": "#d0584d",
+}
+
+
+def build_notice_styles(c: ThemeColors) -> str:
+    dark = c.window.lightness() < 128
+    rules = []
+    for kind, base in NOTICE_BASE_COLORS.items():
+        color = QColor(base)
+        background = mix_colors(color, c.window, 0.82 if dark else 0.90)
+        border = mix_colors(color, c.window, 0.50 if dark else 0.62)
+        rules.append(
+            f"""
+        QFrame#packageDetailsNotice[noticeKind="{kind}"] {{
+            background: {background.name()};
+            border: 1px solid {border.name()};
+            border-radius: 8px;
+        }}"""
+        )
+    for outcome, base in REVIEW_OUTCOME_COLORS.items():
+        color = QColor(base)
+        background = mix_colors(color, c.window, 0.82 if dark else 0.88)
+        border = mix_colors(color, c.window, 0.40 if dark else 0.50)
+        rules.append(
+            f"""
+        QFrame#aurReviewOutcome[outcome="{outcome}"] {{
+            background: {background.name()};
+            border: 1px solid {border.name()};
+            border-radius: 10px;
+        }}"""
+        )
+    return "".join(rules) + f"""
+        QLabel#packageDetailsNoticeText, QLabel#aurReviewOutcomeText {{
+            color: {c.text.name()};
+        }}
+        QLabel#aurReviewOutcomeTitle {{
+            color: {c.text.name()};
+            font-size: 15px;
+            font-weight: 700;
+        }}
+"""
+
+
 def build_styles(c: ThemeColors) -> str:
-    return f"""
+    return build_notice_styles(c) + f"""
         QWidget {{
             color: {c.text.name()};
         }}
@@ -110,6 +163,10 @@ def build_styles(c: ThemeColors) -> str:
         }}
         QLabel#detailLinkText {{
             color: {c.accent.name()};
+        }}
+        QScrollArea#preferencesScroll, QScrollArea#preferencesScroll > QWidget > QWidget {{
+            background: transparent;
+            border: none;
         }}
         QScrollArea#packageDetailsScroll, QWidget#packageDetailsContent {{
             background: transparent;

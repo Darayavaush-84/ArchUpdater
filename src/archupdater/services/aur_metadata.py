@@ -143,6 +143,7 @@ def apply_aur_rpc_metadata(
         )
         source_metadata.first_submitted = format_timestamp(metadata.get("FirstSubmitted"))
         source_metadata.last_modified = format_timestamp(metadata.get("LastModified"))
+        source_metadata.last_modified_timestamp = parse_timestamp(metadata.get("LastModified"))
         package.homepage = optional_str(metadata.get("URL")) or package.homepage
         source_metadata.licenses = merge_metadata_list(
             source_metadata.licenses,
@@ -241,12 +242,19 @@ def optional_str(value: object) -> str | None:
     return text or None
 
 
-def format_timestamp(value: object) -> str | None:
+def parse_timestamp(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         timestamp = int(str(value))
     except (TypeError, ValueError):
         return None
-    if timestamp <= 0:
+    return timestamp if timestamp > 0 else None
+
+
+def format_timestamp(value: object) -> str | None:
+    timestamp = parse_timestamp(value)
+    if timestamp is None:
         return None
     try:
         return datetime.fromtimestamp(timestamp, tz=timezone.utc).date().isoformat()

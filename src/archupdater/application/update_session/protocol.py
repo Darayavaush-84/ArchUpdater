@@ -13,7 +13,7 @@ from archupdater.domain.update_plan import (
 )
 
 
-UPDATE_PLAN_SCHEMA_VERSION = 7
+UPDATE_PLAN_SCHEMA_VERSION = 9
 MAX_UPDATE_PLAN_BYTES = 16 * 1024 * 1024
 PLAN_ITEM_FIELDS = frozenset(
     {
@@ -28,8 +28,12 @@ PLAN_ITEM_FIELDS = frozenset(
         "expected_version",
         "current_version",
         "dynamic_version",
+        "aur_last_modified",
+        "aur_release_delay_hours",
+        "flatpak_commit",
     }
 )
+MAX_AUR_RELEASE_DELAY_HOURS = 24 * 30
 AUR_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@._+-]+$")
 FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
@@ -104,6 +108,9 @@ def serialize_update_plan(plan: UpdatePlan) -> dict[str, object]:
                 "expected_version": item.expected_version,
                 "current_version": item.current_version,
                 "dynamic_version": item.dynamic_version,
+                "aur_last_modified": item.aur_last_modified,
+                "aur_release_delay_hours": item.aur_release_delay_hours,
+                "flatpak_commit": item.flatpak_commit,
             }
             for item in plan.items
         ],
@@ -169,6 +176,15 @@ def _bool_field(payload: dict[object, object], key: str) -> bool:
     return value
 
 
+def _optional_int_field(payload: dict[object, object], key: str) -> int | None:
+    value = _field(payload, key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"Update plan field {key!r} must be a non-negative integer or null.")
+    return value
+
+
 def _dict_list_field(payload: dict[object, object], key: str) -> list[dict[object, object]]:
     value = _field(payload, key)
     if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
@@ -199,6 +215,9 @@ def _plan_item(payload: dict[object, object]) -> UpdatePlanItem:
         expected_version=_optional_string_field(payload, "expected_version"),
         current_version=_optional_string_field(payload, "current_version"),
         dynamic_version=_bool_field(payload, "dynamic_version"),
+        aur_last_modified=_optional_int_field(payload, "aur_last_modified"),
+        aur_release_delay_hours=_optional_int_field(payload, "aur_release_delay_hours"),
+        flatpak_commit=_optional_string_field(payload, "flatpak_commit"),
     )
     _validate_plan_item_semantics(item)
     return item
@@ -227,6 +246,7 @@ def _validate_plan_item_semantics(item: UpdatePlanItem) -> None:
                 item.package_base,
                 item.expected_version,
                 item.current_version,
+                item.flatpak_commit,
             )
         ) or item.dynamic_version:
             raise ValueError("Flatpak cleanup item contains inconsistent fields.")
@@ -245,6 +265,11 @@ def _validate_plan_item_semantics(item: UpdatePlanItem) -> None:
             raise ValueError("Flatpak update reference is invalid.")
     elif item.installation_scope is not None:
         raise ValueError("Installation scope is only valid for Flatpak items.")
+    if item.source is UpdateSource.FLATPAK and not item.target_id.startswith("runtime/"):
+        if not re.fullmatch(r"[0-9a-f]{64}", item.flatpak_commit or ""):
+            raise ValueError("Flatpak apps require a reviewed commit.")
+    elif item.flatpak_commit is not None:
+        raise ValueError("Only Flatpak apps can specify a reviewed commit.")
     if item.source is UpdateSource.AUR:
         if not all((item.package_name, item.package_base, item.expected_version)):
             raise ValueError("AUR update items require package name, base, and version.")
@@ -258,8 +283,19 @@ def _validate_plan_item_semantics(item: UpdatePlanItem) -> None:
             raise ValueError("Dynamic AUR updates require the latest-commit marker.")
         if item.dynamic_version and not item.current_version:
             raise ValueError("Dynamic AUR updates require the current installed version.")
-    elif item.current_version is not None or item.dynamic_version:
-        raise ValueError("Dynamic and current versions are only valid for AUR items.")
+        if item.aur_release_delay_hours is not None and (
+            item.dynamic_version or item.aur_release_delay_hours > MAX_AUR_RELEASE_DELAY_HOURS
+        ):
+            raise ValueError("AUR release delay is invalid.")
+        if item.aur_last_modified is not None and item.aur_release_delay_hours is None:
+            raise ValueError("AUR modification time requires a release delay.")
+    elif (
+        item.current_version is not None
+        or item.dynamic_version
+        or item.aur_last_modified is not None
+        or item.aur_release_delay_hours is not None
+    ):
+        raise ValueError("Dynamic versions, current versions and release delays are only valid for AUR items.")
     if item.source in {
         UpdateSource.SYSTEM,
         UpdateSource.FLATPAK,

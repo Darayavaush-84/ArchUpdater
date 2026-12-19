@@ -88,18 +88,26 @@ class UpdateApplication:
         package_base: str | None = None,
         *,
         lock_vcs_sources: bool = False,
+        installed_version: str = "",
     ) -> AurPkgbuildReview:
         return self.installation_use_case.aur_pkgbuild_review(
             package_name,
             package_base,
             lock_vcs_sources=lock_vcs_sources,
+            installed_version=installed_version,
         )
+
+    def record_aur_installed_commit(self, package_name: str, commit: str, version: str) -> None:
+        self.installation_use_case.record_aur_installed_commit(package_name, commit, version)
 
     def aur_missing_build_dependencies(self, review: AurPkgbuildReview) -> list[str]:
         return self.installation_use_case.aur_missing_build_dependencies(review)
 
     def discard_aur_pkgbuild_review(self, review: AurPkgbuildReview) -> None:
         self.installation_use_case.discard_aur_pkgbuild_review(review)
+
+    def aur_last_modified(self, package_name: str) -> int | None:
+        return self.installation_use_case.aur_last_modified(package_name)
 
     def record_aur_vcs_install(
         self,

@@ -106,6 +106,30 @@ stops the timer and disconnects the network subscription; hiding to the tray ret
 Long delays wake up in slices of at most five minutes and compare against the wall clock,
 because `QTimer` follows the monotonic clock, which stops during suspend.
 
+`PacmanUpdateService` runs `checkupdates` once per remote check. A per-user directory
+lock covers synchronization, the full `pacman -Qu` query (including ignored packages) and
+metadata reads. The completion digest covers `pacman-conf` output and the sync files.
+Changes, corruption, an unfinished scan or a leftover transaction lock invalidate the cache.
+The temporary link to pacman's installed packages is removed when the scan ends. Installation
+passes the original expected versions directly to the helper. It checks the actual
+`pacman -Syu` summary before answering the installation prompt. Failed and cancelled
+transactions trigger a fresh remote check even if system packages were selected.
+
+The helper and the UI share a parser for the English pacman summary. The UI compares
+the final rows with the active system packages. Only a new installation with a matching
+direct dependency in the reviewed metadata gets an informational prompt. A missing
+update is distinct from a removal. The original summary remains available in Details.
+The default answer to a changed transaction is always Cancel.
+
+Supervised commands start an isolated interpreter to set the parent-death signal and
+verify the parent PID before replacing themselves with the requested program. No Python
+callback runs between fork and exec. Critical transactions can still finish after a disconnect.
+
+The managed launchers use `venv/bin/python` linked to `/usr/bin/python3` and expose
+only the application package and its distribution metadata through `venv/app`. This keeps
+the app visible when Python changes its versioned site directory. Arch supplies PySide6
+and packaging. A self-update skips dependencies from a different Python minor version.
+
 Before a remote package check, `UpdateCheckWorker` queries pacman's effective download
 timeout setting off the GUI thread. If timeouts are disabled, a foreground window offers
 to enable them once per application session. The worker waits for the choice and any
@@ -141,6 +165,250 @@ enough to report full success when some steps failed, were skipped or remain inc
 `presentation/theme.py` assembles the stylesheet from `presentation/styles/`. `palette.py`
 derives colors once, and the section builders retain the original cascade order. Keep this
 order when editing overlapping selectors. Splitting the stylesheet does not change its output.
+
+## User-Facing Wording
+
+ArchUpdater is meant for everyday Linux users, not packaging experts. Security advisories,
+Flatpak permissions, AUR build file review and the AUR release delay follow the same rule: say
+in plain words what changed and what to do, and keep technical details (diffs, permission names,
+advisory ids, timestamps) in a collapsed "Technical details" section. The plain wording lives in
+`presentation/package_notices.py`; the facts behind it are domain types that know nothing about
+their wording.
+
+## Security Advisories
+
+`ArchSecurityService` reads `https://security.archlinux.org/issues/all.json`, the feed used by
+`arch-audit` (`/all.json` only redirects there), with an injectable `open_url` like
+`ArchNewsService`. Groups without a fixed version or marked "Not affected" are ignored.
+`UpdateCheckCoordinator` reads the feed only when the check found system updates and attaches to
+each package the advisories its new version fixes: `installed < fixed <= new`, compared with
+`domain/versions.py`, a port of libalpm's `alpm_pkg_vercmp` that tests compare with the real
+`vercmp` when it is installed.
+
+- **List**: a "Security fix" badge. High and critical advisories add one line in the note above
+  the list: "Some updates fix security problems. Updating soon is recommended."
+- **Details**: one plain sentence in the package details; group ids, severity, CVE and ASA ids
+  and links are in the collapsed "Security: Technical Details" section.
+- **Failure** to read the feed is a check warning and never blocks a check or an update.
+
+## Flatpak Permission Changes
+
+For app updates, `FlatpakUpdateService` reads `flatpak info --show-metadata` for the installed
+version and `flatpak remote-info --show-commit --show-metadata` for the new one, in the same installation.
+The full commit travels with the plan. For each app, the batch starts `flatpak_transaction.py`
+under the unprivileged system Python with PyGObject. The worker asks libflatpak to resolve a
+normal update in the selected installation. Requesting an explicit commit would require root
+for system apps. The `ready` handler checks the full commit on that same transaction before
+deployment. Only the reviewed app update and runtime dependencies may proceed. A different
+transaction requires a fresh review. The batch also checks the full installed hash afterward.
+Standalone runtime updates remain grouped by installation.
+`services/flatpak_permissions.py` compares the `[Context]` lists and the bus policies. Only added
+permissions are reported: a read-only path that becomes read-write, or a bus name that goes from
+`see` to `talk` or `own`, counts as added; removals and downgrades do not. Metadata that cannot be
+read or parsed locks that app out of the plan with a warning. A removed filesystem
+exclusion under a remaining grant is reported as an added permission.
+
+- **Wording**: `package_notices.permission_sentence` turns known permissions into sentences, for
+  example "It will be able to read and change the files in your home folder". Others are listed by
+  their technical name under "Other new permissions".
+- **Where**: a "New permissions" badge, a notice in the details and, before the update starts,
+  `FlatpakPermissionsDialog`, which lists the affected apps. Clearing an app removes it from the
+  plan and keeps the other updates; cancelling the dialog cancels the update.
+
+## AUR Build File Review
+
+The review dialog no longer asks users to read the build files to the end. It shows an outcome
+computed in the batch process by `services/aur_review_checks.py` from the reviewed files and the
+files of the installed version:
+
+- **Routine update**: only `pkgver`, `pkgrel`, `epoch` and checksums changed (in `.SRCINFO`,
+  source lines that differ only by the version count as unchanged). "Update" is the default.
+- **Worth a look**: new dependencies, a changed install script, other build changes, or files
+  added or removed, with no risk signal. Each change is listed in plain words.
+- **Caution**: at least one risk signal. "Skip" is the default button and "Update" needs the
+  "I understand the risks" checkbox.
+
+| Risk signal | How it is detected |
+| --- | --- |
+| The program is now downloaded from a different site | a source host in `.SRCINFO` that the installed version did not use |
+| The downloaded file is not verified | a remote, non-VCS source whose checksums are all `SKIP`, unless the installed version already downloaded it that way |
+| During installation it downloads and runs more code from the Internet | a new non-comment line piping `curl`/`wget` into a shell or interpreter |
+| Someone else has recently taken over this package | the AUR maintainer changed in the last 30 days |
+| There is no previous version to compare with | the installed version was not found |
+
+**Previous version.** The reviewed checkout stays a shallow clone. `AurReviewManager` makes a
+separate bare clone with the history, never used for building, and looks for the commit whose
+`.SRCINFO` declares the installed `epoch:pkgver-pkgrel`. Development packages, whose installed
+version never appears in `.SRCINFO`, use the AUR commit recorded at their last installation by
+ArchUpdater. Receipts include the version verified after installation. Unversioned
+receipts and those for a different version are ignored. A failed clone or search means
+"no previous version". Only complete literal version or checksum assignments qualify as
+routine changes in a PKGBUILD. Ambiguous changes require review.
+
+**Maintainer changes.** The AUR keeps no maintainer history, so `AurReviewStateStore`
+(`$XDG_STATE_HOME/archupdater/aur-review.json`) records the maintainer seen at each check and
+review, and the AUR commit installed for each package. The first observation of a package never
+reports a change.
+
+**Technical details**, collapsed: a colored diff against the installed version and the full
+files. Selecting a signal opens the file at its line. The question payload carries the
+assessment and the previous files; the GUI validates both (cited lines must exist, and only
+Caution may have findings). Previous files are left out of the payload when, together with the
+reviewed files, they exceed 16 MiB; the outcome is unaffected.
+
+## AUR Release Age Delay
+
+AUR updates whose package base was modified on the AUR less than a configurable time ago are held
+back, so that harmful uploads have time to be noticed and removed before they are built.
+
+- **Setting**: "Wait before installing newly published AUR updates": do not wait, or 1 to 5
+  days, **3 days by default** (`updates/aur_release_delay_hours`).
+- **Timestamp**: the raw AUR RPC `LastModified` is kept in
+  `AurPackageMetadata.last_modified_timestamp`. Any push restarts the delay. A missing or invalid
+  timestamp holds the update with its own message.
+- **Rule**: `domain.aur_release_age.aur_release_hold` returns the hold for a timestamp, a delay
+  and the current time. `application.aur_release_holds.apply_release_holds` applies it when the
+  list is built and again when the update is confirmed, because a window left open can cross the
+  deadline. Development packages (`dynamic_version`) are exempt.
+- **UI**: held packages stay in the list unselected, with a "Waiting" badge and a details notice
+  ("Published recently: for safety, ArchUpdater waits until <date> before installing it").
+  Selecting one, or "Install Now" in the details, asks for confirmation. "Select All" skips them.
+  The AUR counter shows how many are waiting.
+- **Batch recheck**: the plan carries `aur_last_modified` and `aur_release_delay_hours` (`None`
+  when exempt or disabled, `0` after "Install Now"). Before preparing the review checkout,
+  `AurBackend` fetches `LastModified` again: a package changed since the check, or still within
+  the delay, is skipped with its reason, like a declined review.
+- **Independent of helpers**: the helper is used only for `-Qua`, so this works the same with
+  paru, yay and pikaur.
+
+## First-Run Setup
+
+The first foreground launch of each user opens `FirstRunSetupDialog` before the main window is
+created. `SettingsService.setup_required()` checks `setup/completed`; when the key is missing but
+other settings exist (an upgrade from 1.2.x or earlier), it writes the key without showing the
+window. Starting hidden at login never opens it.
+
+- **Pages**, each with "Use Default Settings": Language (`SYSTEM_LANGUAGE` by default); Sources
+  (AUR on or off with a plain explanation, then the shared "Installing Updates" card with the
+  release delay, Flatpak cleanup and add-on restart); Behavior (the shared "Startup and
+  Background" card).
+- **Defaults of this window only**: start on login and automatic checks every 24 hours, because
+  checks run inside ArchUpdater. The stored defaults stay off, so upgrades keep their behavior.
+- **Language applies immediately**: the translator is installed and the window is rebuilt,
+  keeping the other choices.
+- **Finishing** saves the settings (which also records the Flatpak cleanup preference) and the
+  autostart entry. **Closing** keeps the stored defaults. Both mark setup as completed.
+- **Shared cards**: `presentation/preference_cards.py` (`LanguageCard`, `StartupCard`,
+  `UpdatesCard`) is used by Preferences and the setup window, so a new option appears in both.
+
+## Restart Now After a Language Change
+
+After a language change, Preferences offers "Restart Now" and "Later". "Restart Now" is disabled
+during an update session, with a tooltip saying when it becomes available.
+`app.restart_application` releases the `SingleInstanceGuard`, starts the new process and quits;
+if starting fails, it reacquires the guard and the user is told to restart manually. Before
+quitting it calls `MainWindow.prepare_exit_for_restart()`: `QApplication.quit()` honors an
+ignored close event, so without it a window hidden in the tray (or still marked busy by a
+finished self-update) would keep the old instance running next to the new one. Check results
+are not cached; the new instance runs the check that a fresh foreground launch requests.
+
+## Planned: Assistant Integration
+
+This section describes a planned, optional integration with a ChatGPT plan ("Sign in with
+ChatGPT", in preview at the time of writing). Nothing here is implemented yet; verify the
+official OpenAI developer documentation before building the provider. ArchUpdater must keep
+working exactly as it does today when the integration is absent, disconnected or failing.
+
+Two features use it: **Ask ArchUpdater**, a summary of the available updates that points out
+urgent ones and can expand on release notes, and a **second opinion** during AUR build file
+review. The second opinion never approves a package: the existing review remains the only gate.
+
+### Three parts with separate lifetimes
+
+1. **Facts** are deterministic and useful without the assistant: Arch security advisories,
+   Flatpak permission changes between installed and new versions, the diff of AUR build files
+   against the last built version, and red-flag checks on them (changed source domains, `SKIP`
+   checksums on non-VCS sources, piped downloads into a shell, maintainer changes). They know
+   nothing about the assistant.
+2. **Transport** is the provider: the only code that knows ChatGPT, OAuth and the Responses API.
+3. **Features** are use cases that combine facts with a provider-neutral port.
+
+Changing the provider only touches the transport; removing the assistant leaves the facts.
+
+### Placement
+
+```text
+domain/
+  security_advisories.py     advisories and affected packages
+  assistant.py               AssistantRequest, UntrustedText, AssistantEvent,
+                             UpdateBriefing, ReviewFinding, ReviewOutcome
+services/
+  arch_security.py           same pattern as ArchNewsService, injectable open_url
+  flatpak.py                 permission changes
+  aur_review_checks.py       build file diff and deterministic checks
+  assistant_chatgpt.py       the only module that talks to OpenAI
+infrastructure/
+  assistant_credentials.py   tokens in the Secret Service, never in QSettings
+application/assistant/
+  provider.py                AssistantProvider protocol
+  prompts.py                 instructions and JSON schemas, versioned
+  briefing.py                update summary use case
+  pkgbuild_review.py         second opinion use case and outcome classification
+presentation/
+  assistant_coordinator.py   same role as ArchNewsCoordinator
+container.py                 assistant: AssistantProvider | None
+```
+
+The provider receives its token as a callable from the container, so `services` keeps depending
+only on `domain`. Assistant code runs only in the unprivileged GUI process.
+
+### Rules
+
+- **Small port, streaming from the start**, because adding it later changes every caller:
+
+  ```python
+  class AssistantProvider(Protocol):
+      def is_connected(self) -> bool: ...
+      def run(self, request: AssistantRequest) -> Iterator[AssistantEvent]: ...
+  ```
+
+  Events are domain types (`TextDelta`, `StructuredResult`, `AssistantError(kind)`). OpenAI
+  objects never leave `assistant_chatgpt.py`.
+- **Untrusted data has its own type.** `AssistantRequest` separates `instructions: str` from
+  `payloads: list[UntrustedText]`. Only the provider serializes payloads, delimited, into the
+  user message; build files, release notes and package metadata are always payloads.
+- **Structured output only.** Each use case owns its JSON schema in `prompts.py` and returns
+  domain types; the UI never sees raw JSON. Review schemas contain findings with line numbers
+  and no approval field. `pkgbuild_review.py` checks that cited lines exist and derives the
+  outcome (no findings, to check, suspicious) from findings and deterministic checks. Text in
+  build files addressed to a reviewer or an AI is itself reported as a finding.
+- **The provider gets no tools**: no shell, network or MCP access in these requests.
+- **The second opinion stays parallel to the review gate.** The PKGBUILD review dialog takes
+  one optional `ask_second_opinion` callable; with `None` its button is absent and the dialog
+  behaves as today.
+- **One connection state.** The coordinator exposes whether an account is connected through a
+  signal; every assistant button is enabled from there.
+- **Off the GUI thread**, with the same worker pattern as update checks. Errors and timeouts
+  become `AssistantError` and never block an update.
+- **Explicit opt-in.** Sending the update list reveals installed software, so connecting shows
+  what is sent before enabling it.
+
+### Guardrails to add
+
+Extend `tests/test_architecture_boundaries.py` when the first module lands:
+
+- only `services/assistant_chatgpt.py` imports the OpenAI client or calls its endpoints;
+- `helper` and `batch` import nothing from the assistant modules;
+- `presentation` does not import `assistant_chatgpt` and goes through the container.
+
+Tests use a fake provider; one real provider is enough, with no provider registry.
+
+### Order
+
+1. Facts: advisories, Flatpak permission changes, build file diff and checks.
+2. Port, domain types, fake provider and boundary tests.
+3. `assistant_chatgpt.py` and credentials, after checking the official documentation.
+4. Use cases and UI.
 
 ## Test Collaborators
 

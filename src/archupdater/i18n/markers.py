@@ -28,6 +28,8 @@ TRANSLATION_MARKERS = (
     # application/preflight.py
     QT_TRANSLATE_NOOP("UpdatePreflightService", "Available: {size}"),
     # application/update_sources/check_coordinator.py
+    QT_TRANSLATE_NOOP("UpdateService", "Checking security advisories..."),
+    # application/update_sources/check_coordinator.py
     QT_TRANSLATE_NOOP("UpdateService", "Checking Arch Linux news..."),
     # application/update_sources/check_coordinator.py
     QT_TRANSLATE_NOOP("UpdateService", "Completed"),
@@ -194,9 +196,25 @@ TRANSLATION_MARKERS = (
     # presentation/preferences_coordinator.py
     QT_TRANSLATE_NOOP("MainWindow", "Preferences Saved"),
     # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Restart ArchUpdater?"),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "ArchUpdater will use {language} after a restart."),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Later"),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Restart Now"),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Available when the running update has finished."),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Restart ArchUpdater after the update has finished."),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Restart ArchUpdater to apply the new language."),
+    # presentation/preferences_coordinator.py
+    QT_TRANSLATE_NOOP("MainWindow", "Restart Failed"),
+    # presentation/preferences_coordinator.py
     QT_TRANSLATE_NOOP(
         "MainWindow",
-        "Language preference saved as {language}. Restart ArchUpdater to apply the new language.",
+        "ArchUpdater could not restart. Close it and open it again to apply the new language.",
     ),
     # presentation/preferences_coordinator.py
     QT_TRANSLATE_NOOP("MainWindow", "Startup Preference Failed"),

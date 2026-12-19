@@ -126,7 +126,6 @@ class UpdateCompletionCoordinator:
 
     def _apply_failure(self, message: str, outcome: str) -> None:
         self._clear_selection()
-        use_local_system_db = self._use_local_system_db_for_post_update_refresh()
         self._mark_post_update_refresh_pending()
         self._set_operation_state(
             OperationState.ERROR,
@@ -140,12 +139,11 @@ class UpdateCompletionCoordinator:
         if self._should_show_reboot_advisory_after_failure():
             self._maybe_show_reboot_advisory()
         self._update_selection_actions()
-        QTimer.singleShot(0, lambda: self._start_check_updates(use_local_system_db))
+        QTimer.singleShot(0, lambda: self._start_check_updates(False))
 
     def _apply_cancelled(self, message: str) -> None:
         self._clear_selection()
         final_message = message or self._t("The update was cancelled.")
-        use_local_system_db = self._use_local_system_db_for_post_update_refresh()
         self._mark_post_update_refresh_pending()
         self._set_operation_state(OperationState.IDLE, final_message)
         self._state_cache.clear_update_session()
@@ -154,7 +152,7 @@ class UpdateCompletionCoordinator:
         if self._should_show_reboot_advisory_after_failure():
             self._maybe_show_reboot_advisory()
         self._update_selection_actions()
-        QTimer.singleShot(0, lambda: self._start_check_updates(use_local_system_db))
+        QTimer.singleShot(0, lambda: self._start_check_updates(False))
 
     def _show_system_transaction_error(self) -> None:
         QMessageBox.warning(

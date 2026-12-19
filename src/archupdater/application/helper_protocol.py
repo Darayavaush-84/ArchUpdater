@@ -122,6 +122,7 @@ class HelperRequest:
     aur_review: AurPkgbuildReview | None = None
     expected_version: str | None = None
     expected_versions: dict[str, str] | None = None
+    expected_commits: dict[str, str] | None = None
 
     def to_json_bytes(self) -> bytes:
         payload = {
@@ -171,6 +172,8 @@ class HelperRequest:
             }
         if self.expected_version is not None:
             payload["expected_version"] = self.expected_version
+        if self.expected_commits is not None:
+            payload["expected_commits"] = self.expected_commits
         if self.expected_versions is not None:
             payload["expected_versions"] = self.expected_versions
         return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")

@@ -15,6 +15,8 @@ from archupdater.batch_update_runner import main as batch_main
 from archupdater.application.helper_protocol import HelperAction, HelperRequest
 from archupdater.domain.aur import AurPkgbuildReview, AurReviewFile, AurVcsSource
 from archupdater.domain.enums import UpdateSource
+from archupdater.domain.process_result import CommandProcessResult
+from archupdater.flatpak_transaction import REVIEW_CHANGED
 from archupdater.domain.update_plan import (
     UpdatePlan,
     UpdatePlanAction,
@@ -67,6 +69,7 @@ def _flatpak(ref: str, scope: str = "system") -> UpdatePlanItem:
         UpdateSource.FLATPAK,
         ref,
         installation_scope=scope,
+        flatpak_commit="a" * 64,
         expected_version="2.0",
     )
 
@@ -167,17 +170,7 @@ class BatchRunnerTests(unittest.TestCase):
             run=lambda _request, *, failure_message: CommandRunResult(True, ""),
             close=lambda: None,
         )
-        runner._run_command = lambda command, **_kwargs: CommandRunResult(  # type: ignore[method-assign]
-            True,
-            payload={
-                "output": "\n".join(
-                    f"{item.target_id} 1.0-1 -> {item.expected_version}"
-                    for item in runner._plan.update_items(UpdateSource.SYSTEM)
-                )
-                if command and command[0] == "checkupdates"
-                else ""
-            },
-        )
+        runner._run_command = lambda *_a, **_kw: CommandRunResult(True, payload={"output": ""})
         return runner
 
     def test_pacman_step_preserves_verified_changes_on_success_and_failure(self) -> None:
@@ -517,13 +510,12 @@ class BatchRunnerTests(unittest.TestCase):
         )
         self.assertIn(
             [
-                "flatpak",
-                "update",
-                "--user",
-                "--assumeyes",
-                "--noninteractive",
-                "--",
+                "/usr/bin/python3",
+                "-I",
+                str(Path(__file__).resolve().parents[1] / "src/archupdater/flatpak_transaction.py"),
+                "user",
                 "app/org.kde.Krita/x86_64/stable",
+                "a" * 64,
             ],
             commands,
         )
@@ -574,6 +566,45 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertTrue(result.changed)
         self.assertFalse(result.incomplete)
         self.assertEqual(sum(command[1] == "remote-ls" for command in commands), 1)
+
+    def test_new_app_commit_with_same_version_requires_new_review(self) -> None:
+        ref = "app/org.example.App/x86_64/stable"
+        runner = self._runner(_plan(_flatpak(ref)))
+        runner._events = types.SimpleNamespace(emit=lambda *args, **kwargs: None)
+        runner._print_line = lambda _line: None
+
+        def run_command(command, **_kwargs):
+            self.assertEqual(command[1], "remote-ls")
+            return CommandRunResult(True, payload={"output": _flatpak_preview(ref, commit="b" * 12)})
+
+        runner._run_command = run_command
+        result = runner._run_backend_step(FlatpakBackend())
+        self.assertFalse(result.success)
+        self.assertFalse(result.changed)
+        self.assertIn("review its permissions", result.message)
+
+    def test_flatpak_changed_after_preview_requires_review_without_retry(self) -> None:
+        ref = "app/org.example.App/x86_64/stable"
+        runner = self._runner(_plan(_flatpak(ref)))
+        runner._events = types.SimpleNamespace(emit=lambda *args, **kwargs: None)
+        runner._print_line = lambda _line: None
+        commands = []
+
+        def run_process(command):
+            commands.append(command)
+            if command[1] == "remote-ls":
+                return CommandProcessResult(True, 0, _flatpak_preview(ref))
+            return CommandProcessResult(False, REVIEW_CHANGED, "Error: changed")
+
+        runner._command_available = lambda _command: True
+        runner._run_process = run_process
+        del runner._run_command
+        result = runner._run_backend_step(FlatpakBackend())
+        self.assertFalse(result.success)
+        self.assertFalse(result.changed)
+        self.assertIn("review its permissions", result.message)
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[-1][-3:], ["system", ref, "a" * 64])
 
     def test_flatpak_partial_deployment_reports_only_verified_changes(self) -> None:
         refs = ["app/org.example.One/x86_64/stable", "app/org.example.Two/x86_64/stable"]
@@ -675,6 +706,7 @@ class BatchRunnerTests(unittest.TestCase):
     def test_aur_step_sends_reviewed_manifest_to_typed_privileged_request(self) -> None:
         requests: list[HelperRequest] = []
         discarded: list[str] = []
+        receipts = []
         plan = _plan(_aur("spotify"))
         runner = self._runner(plan)
         review = AurPkgbuildReview(
@@ -687,7 +719,8 @@ class BatchRunnerTests(unittest.TestCase):
             preparation_id="prepared",
         )
         runner._service = types.SimpleNamespace(
-            aur_pkgbuild_review=lambda package_name, package_base=None: review,
+            aur_pkgbuild_review=lambda package_name, package_base=None, **_kwargs: review,
+            record_aur_installed_commit=lambda *args: receipts.append(args),
             aur_missing_build_dependencies=lambda candidate: [],
             discard_aur_pkgbuild_review=lambda candidate: discarded.append(
                 candidate.preparation_id
@@ -697,7 +730,9 @@ class BatchRunnerTests(unittest.TestCase):
         runner._print_line = lambda _line: None  # type: ignore[method-assign]
         runner._command_available = lambda _command: True  # type: ignore[method-assign]
         runner._run_privileged = lambda request, **_kwargs: (  # type: ignore[method-assign]
-            requests.append(request) or CommandRunResult(True, "")
+            requests.append(request) or CommandRunResult(
+                True, payload={"changed": True, "actual_versions": {"spotify": "1.0-1"}}
+            )
         )
 
         result = runner._run_backend_step(AurBackend())
@@ -707,6 +742,7 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(requests[0].aur_review, review)
         self.assertEqual(requests[0].expected_version, "1.0-1")
         self.assertEqual(discarded, ["prepared"])
+        self.assertEqual(receipts, [("spotify", review.commit, "1.0-1")])
 
     def test_aur_split_packages_are_built_and_installed_as_one_group(self) -> None:
         items = [
@@ -729,7 +765,7 @@ class BatchRunnerTests(unittest.TestCase):
             preparation_id="split-review",
         )
         runner._service = types.SimpleNamespace(
-            aur_pkgbuild_review=lambda name, package_base=None: (
+            aur_pkgbuild_review=lambda name, package_base=None, **_kwargs: (
                 review_calls.append((name, package_base)) or review
             ),
             aur_missing_build_dependencies=lambda _review: [],
@@ -780,7 +816,7 @@ class BatchRunnerTests(unittest.TestCase):
         review_calls: list[tuple[str, str | None, bool]] = []
         receipts: list[tuple[str, str, tuple[AurVcsSource, ...]]] = []
 
-        def review_package(name, package_base=None, *, lock_vcs_sources=False):  # noqa: ANN001
+        def review_package(name, package_base=None, *, lock_vcs_sources=False, **_kwargs):  # noqa: ANN001
             review_calls.append((name, package_base, lock_vcs_sources))
             return review
 
@@ -820,7 +856,7 @@ class BatchRunnerTests(unittest.TestCase):
         runner = self._runner(_plan(_aur("spotify")))
         discarded: list[str] = []
         runner._service = types.SimpleNamespace(
-            aur_pkgbuild_review=lambda package_name, package_base=None: AurPkgbuildReview(
+            aur_pkgbuild_review=lambda package_name, package_base=None, **_kwargs: AurPkgbuildReview(
                 package_name,
                 package_base or package_name,
                 "pkgname=spotify",
@@ -875,7 +911,7 @@ class BatchRunnerTests(unittest.TestCase):
         questions: list[dict[str, object]] = []
         runner = self._runner(_plan(_aur("spotify"), _aur("visual-studio-code-bin")))
         runner._service = types.SimpleNamespace(
-            aur_pkgbuild_review=lambda package_name, package_base=None: AurPkgbuildReview(
+            aur_pkgbuild_review=lambda package_name, package_base=None, **_kwargs: AurPkgbuildReview(
                 package_name,
                 package_base or package_name,
                 f"pkgname={package_name}",
@@ -918,7 +954,7 @@ class BatchRunnerTests(unittest.TestCase):
         install_requests: list[HelperRequest] = []
         runner = self._runner(_plan(_aur("spotify"), _aur("visual-studio-code-bin")))
         runner._service = types.SimpleNamespace(
-            aur_pkgbuild_review=lambda package_name, package_base=None: AurPkgbuildReview(
+            aur_pkgbuild_review=lambda package_name, package_base=None, **_kwargs: AurPkgbuildReview(
                 package_name,
                 package_base or package_name,
                 f"pkgname={package_name}",
@@ -950,7 +986,7 @@ class BatchRunnerTests(unittest.TestCase):
         install_requests: list[HelperRequest] = []
         runner = self._runner(_plan(_aur("spotify")))
         runner._service = types.SimpleNamespace(
-            aur_pkgbuild_review=lambda package_name, package_base=None: AurPkgbuildReview(
+            aur_pkgbuild_review=lambda package_name, package_base=None, **_kwargs: AurPkgbuildReview(
                 package_name,
                 package_base or package_name,
                 "pkgname=spotify",
@@ -1005,13 +1041,12 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(requests, [])
         self.assertIn(
             [
-                "flatpak",
-                "update",
-                "--system",
-                "--assumeyes",
-                "--noninteractive",
-                "--",
+                "/usr/bin/python3",
+                "-I",
+                str(Path(__file__).resolve().parents[1] / "src/archupdater/flatpak_transaction.py"),
+                "system",
                 "app/org.kde.Krita/x86_64/stable",
+                "a" * 64,
             ],
             commands,
         )
@@ -1242,33 +1277,6 @@ class BatchRunnerTests(unittest.TestCase):
             {"linux": "2.0-1", "mesa": "2.0-1"},
         )
 
-    def test_system_step_requires_confirmation_when_manifest_changes(self) -> None:
-        runner = self._runner(_plan(_system("linux")))
-        requests: list[HelperRequest] = []
-        decisions: list[dict[str, object]] = []
-        runner._events = types.SimpleNamespace(emit=lambda _event_type, **_payload: None)
-        runner._print_line = lambda _line: None  # type: ignore[method-assign]
-        runner._interaction = types.SimpleNamespace(
-            request_question=lambda payload: decisions.append(payload) or True
-        )
-        runner._run_command = lambda _command, **_kwargs: CommandRunResult(  # type: ignore[method-assign]
-            True,
-            payload={"output": "linux 2.0-1 -> 2.1-1\nglibc 1.0-1 -> 2.0-1"},
-        )
-        runner._run_privileged = lambda request, **_kwargs: (  # type: ignore[method-assign]
-            requests.append(request) or CommandRunResult(True)
-        )
-
-        result = runner._run_backend_step(PacmanBackend())
-
-        self.assertTrue(result.success)
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(
-            requests[0].expected_versions,
-            {"linux": "2.1-1", "glibc": "2.0-1"},
-        )
-        self.assertEqual(decisions[0]["question_type"], "transaction_change")
-
     def test_system_step_succeeds_without_change_when_no_updates_remain(self) -> None:
         runner = self._runner(_plan(_system("linux")))
         requests: list[HelperRequest] = []
@@ -1278,19 +1286,16 @@ class BatchRunnerTests(unittest.TestCase):
         runner._interaction = types.SimpleNamespace(
             request_question=lambda payload: decisions.append(payload) or True
         )
-        runner._run_command = lambda _command, **_kwargs: CommandRunResult(  # type: ignore[method-assign]
-            True,
-            payload={"output": ""},
-        )
+        runner._run_command = lambda *_a, **_kw: self.fail("duplicate preview")
         runner._run_privileged = lambda request, **_kwargs: (  # type: ignore[method-assign]
-            requests.append(request) or CommandRunResult(True)
+            requests.append(request) or CommandRunResult(True, payload={"changed": False})
         )
 
         result = runner._run_backend_step(PacmanBackend())
 
         self.assertTrue(result.success)
         self.assertFalse(result.changed)
-        self.assertEqual(len(requests), 0)
+        self.assertEqual(requests[0].expected_versions, {"linux": "2.0-1"})
         self.assertEqual(decisions, [])
 
     def test_user_flatpak_step_skips_refs_that_are_no_longer_updates(self) -> None:

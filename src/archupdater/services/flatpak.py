@@ -18,6 +18,7 @@ from archupdater.domain.enums import FlatpakRefKind, UpdateSource
 from archupdater.domain.package_metadata import FlatpakPackageMetadata
 from archupdater.domain.packages import PackageReleaseNote, PackageUpdate
 from archupdater.services.command_runner import CommandRunner
+from archupdater.services.flatpak_permissions import added_permissions
 from archupdater.services.io_limits import read_limited
 from archupdater.domain.package_size import format_size_diff
 
@@ -33,6 +34,7 @@ class FlatpakUpdateService:
     APPSTREAM_TIMEOUT_SECONDS = 180
     QUERY_TIMEOUT_SECONDS = 120
     INSTALLED_LIST_TIMEOUT_SECONDS = 120
+    METADATA_TIMEOUT_SECONDS = 60
     MAX_RELEASE_NOTES = 5
     MAX_APPSTREAM_BYTES = 64 * 1024 * 1024
 
@@ -197,7 +199,62 @@ class FlatpakUpdateService:
                     "Some Flatpak update lines could not be parsed: {lines}",
                 ).format(lines="; ".join(unparsed_lines[:3]))
             )
+        if ref_kind is FlatpakRefKind.APP:
+            self._apply_permission_changes(scope, packages, logs, warnings)
         return packages, logs, warnings
+
+    def _apply_permission_changes(
+        self,
+        scope: str,
+        packages: list[PackageUpdate],
+        logs: list[CheckLogEntry],
+        warnings: list[str],
+    ) -> None:
+        unchecked: list[str] = []
+        for package in packages:
+            metadata = package.source_metadata
+            if not isinstance(metadata, FlatpakPackageMetadata):
+                continue
+            installation = metadata.installation_scope or scope
+            if metadata.remote and installation in {"system", "user"}:
+                installed = self.runner.run(
+                    ["flatpak", "info", f"--{installation}", "--show-metadata", "--", metadata.ref],
+                    timeout_seconds=self.METADATA_TIMEOUT_SECONDS,
+                )
+                latest = self.runner.run(
+                    [
+                        "flatpak", "remote-info", f"--{installation}", "--show-commit",
+                        "--show-metadata", "--", metadata.remote, metadata.ref,
+                    ],
+                    timeout_seconds=self.METADATA_TIMEOUT_SECONDS,
+                )
+                logs.extend([installed, latest])
+                # Both fields come from the same immutable revision.
+                commit, _, content = latest.stdout.partition("\n")
+                if (
+                    installed.exit_code == latest.exit_code == 0
+                    and re.fullmatch(r"[0-9a-f]{64}", commit)
+                ):
+                    changes = added_permissions(installed.stdout, content)
+                    if changes is not None:
+                        metadata.reviewed_commit = commit
+                        package.added_permissions = changes
+                        continue
+            unchecked.append(package.name)
+            package.selected = False
+            package.selection_locked = True
+            package.selection_lock_reason = QCoreApplication.translate(
+                "FlatpakUpdateService",
+                "New Flatpak permissions could not be checked for: {apps}",
+            ).format(apps=package.name)
+            package.warnings.append(package.selection_lock_reason)
+        if unchecked:
+            warnings.append(
+                QCoreApplication.translate(
+                    "FlatpakUpdateService",
+                    "New Flatpak permissions could not be checked for: {apps}",
+                ).format(apps=", ".join(unchecked[:5]))
+            )
 
     def _release_notes(
         self,

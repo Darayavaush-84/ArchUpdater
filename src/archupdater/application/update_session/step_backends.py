@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import re
-import tempfile
+from datetime import datetime, timezone
 
 from archupdater.domain.enums import UpdateSource
+from archupdater.domain.flatpak_permissions import flatpak_update_groups
+from archupdater.flatpak_transaction import REVIEW_CHANGED, app_update_command
 from archupdater.domain.aur import AurInstallTarget, AurPkgbuildReview
+from archupdater.domain.aur_release_age import aur_release_hold
 from archupdater.domain.update_plan import UpdatePlan, UpdatePlanItem
 from archupdater.application.helper_protocol import HelperAction, HelperRequest
 from archupdater.application.update_session.protocol import BatchOutcome
@@ -42,39 +45,7 @@ class PacmanBackend:
             context.print_line(message.format(packages=reviewed))
 
         expected_versions = _expected_versions(system_items)
-        with tempfile.TemporaryDirectory(prefix="archupdater-checkupdates-") as database_path:
-            preview_result = context.run_command(
-                ["checkupdates", "--nocolor"],
-                failure_message=context.translate(
-                    "Could not safely refresh the pacman transaction preview."
-                ),
-                extra_env={"CHECKUPDATES_DB": database_path},
-                success_codes=frozenset({0, 2}),
-            )
-        if not preview_result.success:
-            return BackendRunResult(False, preview_result.message)
-
-        actual_versions = _parse_checkupdates_versions(
-            str((preview_result.payload or {}).get("output") or "")
-        )
-        if actual_versions != expected_versions:
-            if not actual_versions:
-                return BackendRunResult(
-                    True,
-                    context.translate("No reviewed system updates remain available."),
-                    changed=False,
-                )
-            if not _confirm_plan_change(
-                context,
-                title=context.translate("System Update Changed"),
-                actual_versions=actual_versions,
-            ):
-                return BackendRunResult(
-                    False,
-                    context.translate("The changed system transaction was not approved."),
-                )
-            expected_versions = actual_versions
-
+        # The helper checks the final pacman summary against the original plan.
         command_result = context.run_privileged(
             HelperRequest(
                 action=HelperAction.RUN_SYSTEM_UPDATE,
@@ -146,17 +117,31 @@ class AurBackend:
                     changed=changed,
                     incomplete=changed,
                 )
+            hold_reason = self._release_hold_reason(context, item, package_name)
+            if hold_reason is not None:
+                skipped.extend(target.package_name for target in targets)
+                for candidate in group:
+                    self._emit_skipped(context, candidate, reason=hold_reason)
+                context.print_line(
+                    context.translate("Skipped {package}: {reason}").format(
+                        package=package_name,
+                        reason=hold_reason,
+                    )
+                )
+                continue
             try:
                 if any(target.dynamic_version for target in targets):
                     review = context.service.aur_pkgbuild_review(
                         package_name,
                         item.package_base,
                         lock_vcs_sources=True,
+                        installed_version=targets[0].current_version,
                     )
                 else:
                     review = context.service.aur_pkgbuild_review(
                         package_name,
                         item.package_base,
+                        installed_version=targets[0].current_version,
                     )
             except Exception as exc:
                 return self._failure(context, package_name, exc, changed=changed)
@@ -226,8 +211,19 @@ class AurBackend:
                         changed=changed,
                         incomplete=changed or payload.get("reason") == "postcondition_failed",
                     )
+                actual_versions = payload.get("actual_versions")
+                if isinstance(actual_versions, dict) and payload.get("changed") is True:
+                    for target in targets:
+                        installed = actual_versions.get(target.package_name)
+                        if not isinstance(installed, str) or not installed:
+                            continue
+                        try:
+                            context.service.record_aur_installed_commit(
+                                target.package_name, review.commit, installed
+                            )
+                        except OSError as exc:
+                            context.emit_log(str(exc))
                 if any(target.dynamic_version for target in targets):
-                    actual_versions = (install_result.payload or {}).get("actual_versions")
                     if not isinstance(actual_versions, dict):
                         return BackendRunResult(
                             False,
@@ -297,6 +293,36 @@ class AurBackend:
             changed=changed,
         )
 
+    def _release_hold_reason(
+        self,
+        context: BackendRunContext,
+        item: UpdatePlanItem,
+        package_name: str,
+    ) -> str | None:
+        delay_hours = item.aur_release_delay_hours
+        if delay_hours is None:
+            return None
+        try:
+            current = context.service.aur_last_modified(package_name)
+        except Exception:
+            current = None
+        if current is None:
+            if delay_hours == 0:
+                return None
+            return context.translate(
+                "ArchUpdater could not confirm when this AUR update was published."
+            )
+        if item.aur_last_modified is not None and current != item.aur_last_modified:
+            return context.translate(
+                "The package changed on the AUR after the last check. Check for updates again."
+            )
+        hold = aur_release_hold(current, delay_hours=delay_hours, now=datetime.now(timezone.utc))
+        if hold is None or hold.held_until is None:
+            return None
+        return context.translate(
+            "It was published recently; ArchUpdater waits until {date} before installing it."
+        ).format(date=hold.held_until.astimezone().strftime("%Y-%m-%d %H:%M"))
+
     def _confirm_pkgbuild_review(
         self,
         context: BackendRunContext,
@@ -330,6 +356,12 @@ class AurBackend:
                     }
                     for reviewed_file in review.files
                 ],
+                "previous_commit": review.previous_commit,
+                "previous_files": [
+                    {"path": previous.path, "content": previous.content}
+                    for previous in _previous_files_for_payload(review)
+                ],
+                "assessment": _assessment_payload(review),
             }
         )
         return response is True
@@ -376,6 +408,39 @@ class AurBackend:
         for item in items:
             groups.setdefault(item.package_base or self._package_name(item), []).append(item)
         return list(groups.values())
+
+
+MAX_REVIEW_PAYLOAD_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _previous_files_for_payload(review: AurPkgbuildReview) -> tuple:
+    """The previous files only feed the diff view; drop them before the event gets too large.
+
+    The assessment was already computed from them in this process.
+    """
+    total = sum(len(item.content.encode("utf-8")) for item in review.files)
+    total += sum(len(item.content.encode("utf-8")) for item in review.previous_files)
+    return review.previous_files if total <= MAX_REVIEW_PAYLOAD_FILE_BYTES else ()
+
+
+def _assessment_payload(review: AurPkgbuildReview) -> dict[str, object] | None:
+    assessment = review.assessment
+    if assessment is None:
+        return None
+    return {
+        "outcome": assessment.outcome.value,
+        "findings": [
+            {
+                "signal": finding.signal.value,
+                "path": finding.path,
+                "line": finding.line,
+                "detail": finding.detail,
+            }
+            for finding in assessment.findings
+        ],
+        "changes": [change.value for change in assessment.changes],
+        "new_dependencies": list(assessment.new_dependencies),
+    }
 
 
 class FlatpakBackend:
@@ -450,6 +515,24 @@ class FlatpakBackend:
                 for ref in refs
                 if ref in available_updates
             }
+            pins: dict[str, str] = {}
+            for item in items:
+                ref = item.target_id
+                if ref.startswith("runtime/") or ref not in actual_versions:
+                    continue
+                commit = item.flatpak_commit or ""
+                if (
+                    not re.fullmatch(r"[0-9a-f]{64}", commit)
+                    or not commit.startswith(available_updates[ref][1])
+                    or actual_versions[ref] != expected_versions[ref]
+                ):
+                    return BackendRunResult(
+                        False,
+                        context.translate("A Flatpak app changed. Check for updates again to review its permissions."),
+                        changed=changed,
+                        incomplete=changed,
+                    )
+                pins[ref] = commit
             approved_refs = refs
             if actual_versions != expected_versions:
                 if not actual_versions:
@@ -467,21 +550,34 @@ class FlatpakBackend:
                         changed=changed,
                         incomplete=changed,
                     )
-            if approved_refs:
-                command_result = context.run_command(
-                    [
+            for group in flatpak_update_groups(approved_refs):
+                pin = pins.get(group[0])
+                command = (
+                    app_update_command(scope, group[0], pin)
+                    if pin
+                    else [
                         "flatpak",
                         "update",
                         f"--{scope}",
                         "--assumeyes",
                         "--noninteractive",
                         "--",
-                        *approved_refs,
-                    ],
+                        *group,
+                    ]
+                )
+                command_result = context.run_command(
+                    command,
                     failure_message=context.translate("Flatpak update failed."),
                 )
+                if pin and (command_result.payload or {}).get("return_code") == REVIEW_CHANGED:
+                    return BackendRunResult(
+                        False,
+                        context.translate("A Flatpak app changed. Check for updates again to review its permissions."),
+                        changed=changed,
+                        incomplete=changed,
+                    )
                 completed_refs: set[str] = set()
-                for ref in approved_refs:
+                for ref in group:
                     verify_result = context.run_command(
                         ["flatpak", "info", f"--{scope}", "--show-commit", "--", ref],
                         failure_message=context.translate(
@@ -491,14 +587,15 @@ class FlatpakBackend:
                     installed_commit = str(
                         (verify_result.payload or {}).get("output") or ""
                     ).strip()
-                    # remote-ls reports a 12-character commit; info reports all 64.
+                    # Apps have a full reviewed hash, runtimes a remote-ls prefix.
+                    expected = pin or available_updates[ref][1]
                     if (
                         verify_result.success
                         and re.fullmatch(r"[0-9a-f]{64}", installed_commit)
-                        and installed_commit.startswith(available_updates[ref][1])
+                        and installed_commit.startswith(expected)
                     ):
                         completed_refs.add(ref)
-                remaining_refs = set(approved_refs).difference(completed_refs)
+                remaining_refs = set(group).difference(completed_refs)
                 if completed_refs:
                     changed = True
                 if not command_result.success:
@@ -706,20 +803,6 @@ def _parse_flatpak_transaction_output(output: str) -> dict[str, tuple[str, str]]
             return None
         updates[ref] = (version.strip() or branch.strip(), commit)
     return updates
-
-
-_CHECKUPDATES_LINE_RE = re.compile(
-    r"^(?P<name>[A-Za-z0-9@._+-]+)\s+\S+\s+->\s+(?P<version>\S+)$"
-)
-
-
-def _parse_checkupdates_versions(output: str) -> dict[str, str]:
-    versions: dict[str, str] = {}
-    for raw_line in output.splitlines():
-        match = _CHECKUPDATES_LINE_RE.fullmatch(raw_line.strip())
-        if match:
-            versions[match.group("name")] = match.group("version")
-    return versions
 
 
 def _confirm_plan_change(

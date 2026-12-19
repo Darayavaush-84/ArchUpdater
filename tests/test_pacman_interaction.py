@@ -137,7 +137,7 @@ class PacmanInteractionTests(unittest.TestCase):
                     emit_log=lambda text: None, request_question=ask,
                 )
                 with patch(
-                    "archupdater.presentation.update_interaction_dialogs.QMessageBox.question",
+                    "archupdater.presentation.update_interaction_dialogs.QMessageBox.warning",
                     return_value=button,
                 ) as dialog:
                     result = invoker._read_command_result(process, failure_message="failed")

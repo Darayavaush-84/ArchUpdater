@@ -5,6 +5,7 @@ import logging
 
 from PySide6.QtWidgets import QWidget
 
+from archupdater.domain.packages import PackageUpdate
 from archupdater.domain.progress import UpdateProgressSnapshot
 from archupdater.infrastructure.settings import SettingsService
 from archupdater.infrastructure.update_history import UpdateHistoryStore
@@ -94,7 +95,9 @@ class UpdateProgressPresenter:
             self._settings.load_app_settings(), auto_close_after_success=enabled,
         ))
 
-    def handle_question_request(self, payload: object) -> None:
+    def handle_question_request(
+        self, payload: object, packages: list[PackageUpdate] | None = None,
+    ) -> None:
         dialog = self._dialog
         if dialog is not None:
             dialog.set_waiting_for_response(True)
@@ -102,6 +105,7 @@ class UpdateProgressPresenter:
             handle_question_request(
                 parent=dialog or self._parent,
                 payload=payload,
+                packages=packages,
                 submit_response=self._update_controller.submit_question_response,
                 cancel_question=self._update_controller.cancel_question,
             )

@@ -87,7 +87,7 @@ class AurTransactionResultTests(unittest.TestCase):
         ) for name in responses])
         runner = batch_tests.BatchRunnerTests()._runner(plan)
         runner._service = SimpleNamespace(
-            aur_pkgbuild_review=lambda name, base: AurPkgbuildReview(name, base, "fixture"),
+            aur_pkgbuild_review=lambda name, base, **_kwargs: AurPkgbuildReview(name, base, "fixture"),
             aur_missing_build_dependencies=lambda review: [],
             discard_aur_pkgbuild_review=lambda review: None,
         )

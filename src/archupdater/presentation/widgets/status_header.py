@@ -173,6 +173,11 @@ class StatusHeaderWidget(QFrame):
         for source, count in values.items():
             key = self._source_descriptors[source].counter_key
             self.counter_labels[key].setText(str(count))
+        aur_waiting = getattr(counters, "aur_waiting", 0)
+        self.aur_waiting_label.setText(
+            self.tr("{count} waiting").format(count=aur_waiting) if aur_waiting else ""
+        )
+        self.aur_waiting_label.setVisible(aur_waiting > 0)
         cleared_filter = self._filter_state.set_counter_values(values)
         self._sync_visible_cards()
         if cleared_filter:
@@ -248,6 +253,14 @@ class StatusHeaderWidget(QFrame):
         layout.addWidget(title_label)
         layout.addWidget(filter_badge)
         layout.addStretch(1)
+        if descriptor.source is UpdateSource.AUR:
+            self.aur_waiting_label = QLabel()
+            self.aur_waiting_label.setObjectName("counterDetails")
+            self.aur_waiting_label.setToolTip(
+                self.tr("Recently published AUR updates that ArchUpdater holds back for safety")
+            )
+            self.aur_waiting_label.hide()
+            layout.addWidget(self.aur_waiting_label)
         layout.addWidget(value_label)
 
         self._filter_badges[descriptor.source] = filter_badge

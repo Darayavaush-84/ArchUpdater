@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from archupdater.domain.self_update import MAX_WHEEL_BYTES, REPOSITORY, self_update_release
 from archupdater.helper.self_update import (
     ManagedInstall,
+    expose_application,
+    installed_version,
     private_copy,
     site_packages,
     wheel_version,
@@ -206,6 +208,20 @@ class ManagedInstallTests(unittest.TestCase):
 
     def fake_venv(self, path):
         site_packages(path.parent).mkdir(parents=True)
+
+    def test_minor_upgrade_exposes_only_application_and_metadata(self):
+        old = site_packages(self.current)
+        (old / "archupdater").mkdir()
+        (old / "archupdater/__init__.py").write_text("VERSION = 123")
+        prefix = self.current / "venv"
+        (prefix / "bin").mkdir()
+        (prefix / "bin/python").symlink_to("/usr/bin/python3.12")
+        expose_application(self.current, "1.0.0")
+        self.assertEqual(os.readlink(prefix / "bin/python"), "/usr/bin/python3")
+        with patch("archupdater.helper.self_update.site_packages", return_value=prefix / "lib/new"):
+            self.assertEqual(installed_version(self.current), "1.0.0")
+        self.assertFalse((prefix / "app/dependency.py").exists())
+        self.assertEqual((prefix / "app/archupdater/__init__.py").read_text(), "VERSION = 123")
 
     def test_private_copy_rejects_symlink_fifo_owner_and_limit(self):
         source = self.root / "link"

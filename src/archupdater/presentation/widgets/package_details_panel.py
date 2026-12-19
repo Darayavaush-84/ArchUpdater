@@ -3,7 +3,7 @@ from __future__ import annotations
 import html
 from collections.abc import Iterable
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, QT_TRANSLATE_NOOP, QUrl, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QFormLayout,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QLayoutItem,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QStyle,
@@ -76,6 +77,16 @@ LIST_SECTION_LABELS = (
     ("check_dependencies", "Check Dependencies", True),
     ("release_notes", "Release Notes", True),
     ("warnings", "Warnings", False),
+    (
+        "security_details",
+        QT_TRANSLATE_NOOP("PackageDetailsPanel", "Security: Technical Details"),
+        True,
+    ),
+    (
+        "permission_details",
+        QT_TRANSLATE_NOOP("PackageDetailsPanel", "Permissions: Technical Details"),
+        True,
+    ),
 )
 
 
@@ -173,6 +184,8 @@ class _FlowLayout(QLayout):
 
 
 class PackageDetailsPanel(QFrame):
+    install_now_requested = Signal(object)
+
     def __init__(
         self,
         parent: QWidget | None = None,
@@ -183,6 +196,7 @@ class PackageDetailsPanel(QFrame):
         self.setObjectName("card")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self._icon_resolver = icon_resolver or PackageIconResolver()
+        self._current_package: PackageUpdate | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -282,6 +296,7 @@ class PackageDetailsPanel(QFrame):
         details_layout.setSpacing(16)
 
         self._build_header(details_layout)
+        self._build_notices(details_layout)
         self._build_summary_cards(details_layout)
         self._build_technical_details(details_layout)
         self._build_list_sections(details_layout)
@@ -343,6 +358,53 @@ class PackageDetailsPanel(QFrame):
         text_block.addWidget(self._detail_description)
         header_layout.addLayout(text_block, stretch=1)
         details_layout.addWidget(header)
+
+    def _build_notices(self, details_layout: QVBoxLayout) -> None:
+        self._notices_widget = QWidget()
+        self._notices_widget.setObjectName("packageDetailsNotices")
+        self._notices_layout = QVBoxLayout(self._notices_widget)
+        self._notices_layout.setContentsMargins(0, 0, 0, 0)
+        self._notices_layout.setSpacing(8)
+        self._install_now_button = QPushButton(self.tr("Install Now"))
+        self._install_now_button.setProperty("actionKind", "neutral")
+        self._install_now_button.setProperty("density", "compact")
+        self._install_now_button.clicked.connect(self._request_install_now)
+        self._notices_widget.hide()
+        details_layout.addWidget(self._notices_widget)
+
+    def _set_notices(self, view_model: PackageDetailsViewModel) -> None:
+        while self._notices_layout.count():
+            item = self._notices_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None and widget is not self._install_now_button:
+                widget.deleteLater()
+        for notice in view_model.notices:
+            frame = QFrame()
+            frame.setObjectName("packageDetailsNotice")
+            frame.setProperty("noticeKind", notice.kind)
+            frame_layout = QVBoxLayout(frame)
+            frame_layout.setContentsMargins(12, 10, 12, 10)
+            frame_layout.setSpacing(8)
+            label = QLabel(notice.text)
+            label.setObjectName("packageDetailsNoticeText")
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum))
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            frame_layout.addWidget(label)
+            if notice.kind == "waiting" and view_model.can_install_now:
+                frame_layout.addWidget(
+                    self._install_now_button, 0, Qt.AlignmentFlag.AlignLeft
+                )
+            self._notices_layout.addWidget(frame)
+            self._refresh_style(frame)
+        self._install_now_button.setVisible(view_model.can_install_now)
+        self._notices_widget.setVisible(bool(view_model.notices))
+
+    def _request_install_now(self) -> None:
+        if self._current_package is not None:
+            self.install_now_requested.emit(self._current_package)
 
     def _build_summary_cards(self, details_layout: QVBoxLayout) -> None:
         summary = QGridLayout()
@@ -500,6 +562,7 @@ class PackageDetailsPanel(QFrame):
         self._placeholder_widget.hide()
         self._details_scroll.show()
 
+        self._current_package = package
         self._apply_view_model(view_model)
         self._apply_package_icon(package)
         self._scroll_details_to_top()
@@ -517,6 +580,7 @@ class PackageDetailsPanel(QFrame):
             self._list_section_expanded[key] = False
         for section in view_model.chip_sections:
             self._set_chip_section(section.key, section.values)
+        self._set_notices(view_model)
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)

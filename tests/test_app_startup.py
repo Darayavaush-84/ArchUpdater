@@ -22,6 +22,7 @@ class AppStartupTests(unittest.TestCase):
                         "QApplication", "QFont", "QIcon", "QTimer", "SingleInstanceGuard",
                         "AutostartService", "SettingsService", "TranslationManager",
                         "MainWindow", "TrayController", "build_application_stylesheet",
+                        "run_first_run_setup",
                     )
                 }
                 argv = ["archupdater", "--start-hidden"] if hidden else ["archupdater"]
@@ -30,9 +31,16 @@ class AppStartupTests(unittest.TestCase):
                 guard.notify_existing.return_value = existing
                 guard.return_value.acquire.return_value = True
                 mocks["SettingsService"].return_value.load_app_settings.return_value = AppSettings()
+                mocks["SettingsService"].return_value.setup_required.return_value = True
                 mocks["QApplication"].return_value.exec.return_value = 0
 
                 self.assertEqual(main(), 0)
+
+                setup = mocks["run_first_run_setup"]
+                if existing or hidden:
+                    setup.assert_not_called()
+                else:
+                    setup.assert_called_once()
 
                 guard.notify_existing.assert_called_once_with(activate=not hidden)
                 window = mocks["MainWindow"]

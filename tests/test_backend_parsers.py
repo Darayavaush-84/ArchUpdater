@@ -6,7 +6,6 @@ import re
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +30,7 @@ from archupdater.services.aur import (
     AurPkgbuildFetchError,
     AurUpdateService,
 )
+from archupdater.services.aur_review_state import AurReviewStateStore
 from archupdater.services.aur_rpc import AurRpcClient
 from archupdater.services.aur_vcs import AurVcsTracker
 from archupdater.services.command_runner import CommandRunner
@@ -247,6 +247,7 @@ class BackendParserTests(unittest.TestCase):
                             [
                                 "Repository      : core",
                                 "Name            : linux",
+                                "Version         : 6.9.2.arch1-1",
                                 "Description     : Kernel",
                                 "Architecture    : x86_64",
                                 "URL             : https://archlinux.org",
@@ -305,6 +306,9 @@ class BackendParserTests(unittest.TestCase):
                 self.calls: list[tuple[list[str], dict[str, str] | None]] = []
 
             def run(self, command, *, timeout_seconds=None, extra_env=None):  # noqa: ANN001
+                if command == ["pacman-conf"]:
+                    return CommandLogEntry(command=command, exit_code=0, stdout="[core]", stderr="",
+                                           started_at=datetime.now())
                 self.calls.append((command, extra_env))
                 if command[0] == "pacman":
                     return CommandLogEntry(
@@ -343,8 +347,8 @@ class BackendParserTests(unittest.TestCase):
         checkupdates_env = runner.calls[0][1] or {}
         self.assertIn("CHECKUPDATES_DB", checkupdates_env)
         checkupdates_db = Path(checkupdates_env["CHECKUPDATES_DB"])
-        self.assertTrue(checkupdates_db.name.startswith("run-"))
-        self.assertTrue(str(checkupdates_db.parent).endswith("archupdater/checkupdates-db-runs"))
+        self.assertEqual(checkupdates_db.name, "db")
+        self.assertTrue(str(checkupdates_db.parent).endswith("archupdater/pacman"))
         self.assertEqual(
             runner.calls[1][0],
             [
@@ -356,14 +360,16 @@ class BackendParserTests(unittest.TestCase):
                 "never",
             ],
         )
-        self.assertFalse(checkupdates_db.exists())
 
-    def test_pacman_check_includes_ignorepkg_updates_from_temporary_database(self) -> None:
+    def test_pacman_check_includes_ignorepkg_updates_from_private_database(self) -> None:
         class _Runner:
             def __init__(self) -> None:
                 self.checkupdates_db: Path | None = None
 
             def run(self, command, *, timeout_seconds=None, extra_env=None):  # noqa: ANN001
+                if command == ["pacman-conf"]:
+                    return CommandLogEntry(command=command, exit_code=0, stdout="[core]", stderr="",
+                                           started_at=datetime.now())
                 if command == ["checkupdates"]:
                     self.checkupdates_db = Path(extra_env["CHECKUPDATES_DB"])
                     return CommandLogEntry(
@@ -420,15 +426,17 @@ class BackendParserTests(unittest.TestCase):
         self.assertEqual(package.blocked_reason, "Blocked by pacman.conf")
         self.assertIsNotNone(runner.checkupdates_db)
         assert runner.checkupdates_db is not None
-        self.assertFalse(runner.checkupdates_db.exists())
 
-    def test_pacman_metadata_queries_use_the_refreshed_temporary_database(self) -> None:
+    def test_pacman_metadata_queries_use_the_refreshed_private_database(self) -> None:
         class _Runner:
             def __init__(self) -> None:
                 self.checkupdates_db: Path | None = None
                 self.metadata_commands: list[list[str]] = []
 
             def run(self, command, *, timeout_seconds=None, extra_env=None):  # noqa: ANN001
+                if command == ["pacman-conf"]:
+                    return CommandLogEntry(command=command, exit_code=0, stdout="[core]", stderr="",
+                                           started_at=datetime.now())
                 if command == ["checkupdates"]:
                     self.checkupdates_db = Path(extra_env["CHECKUPDATES_DB"])
                     return CommandLogEntry(
@@ -495,14 +503,16 @@ class BackendParserTests(unittest.TestCase):
                 ["pacman", "-Qi", *expected_database_arguments, "linux"],
             ],
         )
-        self.assertFalse(runner.checkupdates_db.exists())
 
-    def test_pacman_checkupdates_database_is_removed_when_refresh_fails(self) -> None:
+    def test_pacman_checkupdates_refresh_failure_raises(self) -> None:
         class _Runner:
             def __init__(self) -> None:
                 self.checkupdates_db: Path | None = None
 
             def run(self, command, *, timeout_seconds=None, extra_env=None):  # noqa: ANN001
+                if command == ["pacman-conf"]:
+                    return CommandLogEntry(command=command, exit_code=0, stdout="[core]", stderr="",
+                                           started_at=datetime.now())
                 self.checkupdates_db = Path(extra_env["CHECKUPDATES_DB"])
                 self.assertTrue(self.checkupdates_db.exists())
                 return CommandLogEntry(
@@ -527,6 +537,7 @@ class BackendParserTests(unittest.TestCase):
                 with patch.object(PacmanUpdateService, "_has_command", return_value=True):
                     with self.assertRaises(PacmanServiceError):
                         service.check_updates()
+                    self.assertFalse((service.checkupdates_workspace.root_path() / "complete").exists())
             finally:
                 if old_cache_home is None:
                     os.environ.pop("XDG_CACHE_HOME", None)
@@ -535,35 +546,6 @@ class BackendParserTests(unittest.TestCase):
 
         self.assertIsNotNone(runner.checkupdates_db)
         assert runner.checkupdates_db is not None
-        self.assertFalse(runner.checkupdates_db.exists())
-
-    def test_pacman_checkupdates_database_prunes_stale_crash_leftovers(self) -> None:
-        service = PacmanUpdateService(runner=self.pacman.runner)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            old_cache_home = os.environ.get("XDG_CACHE_HOME")
-            os.environ["XDG_CACHE_HOME"] = tmp
-            try:
-                root = service.checkupdates_workspace.root_path()
-                root.mkdir(parents=True)
-                stale = root / "run-stale"
-                stale.mkdir()
-                fresh = root / "run-fresh"
-                fresh.mkdir()
-                old_timestamp = time.time() - service.checkupdates_workspace.stale_seconds - 60
-                os.utime(stale, (old_timestamp, old_timestamp))
-
-                created = service._fresh_checkupdates_db_path()
-
-                self.assertFalse(stale.exists())
-                self.assertTrue(fresh.exists())
-                self.assertTrue(created.exists())
-                service._cleanup_checkupdates_db_path(created)
-            finally:
-                if old_cache_home is None:
-                    os.environ.pop("XDG_CACHE_HOME", None)
-                else:
-                    os.environ["XDG_CACHE_HOME"] = old_cache_home
 
     def test_pacman_local_db_query_uses_pacman_qu(self) -> None:
         class _Runner:
@@ -715,7 +697,18 @@ class BackendParserTests(unittest.TestCase):
                 "libfoo.install": "post_install() { :; }\n",
             }
         )
-        service = AurUpdateService(runner=manager.runner, reviews=manager)
+        state_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(state_directory.cleanup)
+
+        def offline(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+            raise OSError("offline")
+
+        service = AurUpdateService(
+            runner=manager.runner,
+            reviews=manager,
+            rpc=AurRpcClient(opener=offline),
+            review_state=AurReviewStateStore(Path(state_directory.name) / "aur-review.json"),
+        )
 
         review = service.fetch_pkgbuild_review("libfoo", "foo")
         self.addCleanup(service.discard_pkgbuild_review, review)
@@ -833,6 +826,9 @@ class BackendParserTests(unittest.TestCase):
 
             def run(self, command, *, timeout_seconds=None):  # noqa: ANN001
                 self.calls += 1
+                if "--show-metadata" in command:
+                    prefix = "a" * 64 + "\n" if "--show-commit" in command else ""
+                    return type("Log", (), {"exit_code": 0, "stdout": prefix + "[Application]\nname=test"})()
                 if "remote-ls" in command:
                     return type(
                         "Log",
@@ -880,12 +876,18 @@ class BackendParserTests(unittest.TestCase):
         self.assertEqual(package.installed_size, "20 MB")
         self.assertEqual(package.current_installed_size, "18 MB")
         self.assertEqual(package.size_diff, "+1.91 MiB")
-        self.assertEqual(len(logs), 2)
+        # remote-ls, list, and the installed and remote metadata of the app.
+        self.assertEqual(len(logs), 4)
+        self.assertEqual(metadata.reviewed_commit, "a" * 64)
+        self.assertEqual(package.added_permissions, [])
         self.assertEqual(warnings, [])
 
     def test_flatpak_check_scope_matches_installed_ref_without_kind_prefix(self) -> None:
         class _Runner:
             def run(self, command, *, timeout_seconds=None):  # noqa: ANN001
+                if "--show-metadata" in command:
+                    prefix = "a" * 64 + "\n" if "--show-commit" in command else ""
+                    return type("Log", (), {"exit_code": 0, "stdout": prefix + "[Application]\nname=test"})()
                 if "remote-ls" in command:
                     return type(
                         "Log",

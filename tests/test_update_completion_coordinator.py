@@ -59,8 +59,13 @@ class UpdateCompletionCoordinatorTests(unittest.TestCase):
         self.assertIn("reboot", calls)
         callback = timer.call_args.args[1]
         callback()
-        self.assertIn(("refresh", True), calls)
-        self.assertEqual(cache.clear_calls, 1)
+        self.assertIn(("refresh", False), calls)
+        calls.clear()
+        with patch("archupdater.presentation.update_completion_coordinator.QTimer.singleShot") as timer:
+            coordinator.apply(success=False, message="Cancelled", outcome=BatchOutcome.CANCELLED.value)
+            timer.call_args.args[1]()
+        self.assertIn(("refresh", False), calls)
+        self.assertEqual(cache.clear_calls, 2)
         parent.deleteLater()
 
     def test_authentication_cancel_closes_and_refreshes_unchanged_system(self) -> None:

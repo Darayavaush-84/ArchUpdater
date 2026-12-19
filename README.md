@@ -2,7 +2,7 @@
 
 **A simple, direct way to keep your Arch desktop up to date.**
 
-[![Version](https://img.shields.io/badge/version-1.2.1-blue)](https://github.com/Darayavaush-84/ArchUpdater/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.3.0-blue)](https://github.com/Darayavaush-84/ArchUpdater/releases/latest)
 [![CI](https://github.com/Darayavaush-84/ArchUpdater/actions/workflows/ci.yml/badge.svg)](https://github.com/Darayavaush-84/ArchUpdater/actions/workflows/ci.yml)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
@@ -55,12 +55,16 @@ sudo ./install.sh
 ```
 
 The installer first checks that systemd is running, and stops without changes if it is not.
-It then installs any missing system dependencies (`git`, `python`, `pacman-contrib`, `fakeroot`,
+It then installs any missing system dependencies (`git`, `python`, `pyside6`,
+`python-packaging`, `python-gobject`, `pacman-contrib`, `fakeroot`,
 `polkit`, `qt6-svg`, `qt6-imageformats`, `github-cli`) through a `pacman -Syu --needed`
 transaction you review, and the Python dependencies automatically. ArchUpdater goes into a
 versioned environment under `/opt/archupdater`, together with the launcher, the privileged helper
 and its Polkit policy.
-Run `sudo ./install.sh` again to install a newer checked-out version.
+Run `sudo ./install.sh` again to install a newer checked-out version. Installations made with
+older launchers need this step once to support Python minor upgrades. The new launchers load
+ArchUpdater from a version-independent path and use the distribution's Python bindings when
+the interpreter changes.
 
 Launch **ArchUpdater** from the application menu or with `archupdater`. It runs as your normal
 user and asks for authorization only for privileged operations.
@@ -109,7 +113,13 @@ ArchUpdater keeps Arch's maintenance rules visible instead of hiding them:
 
 - Pacman updates remain full system transactions; conflicts and replacements that need a
   decision are asked in the app.
-- Update plans that change after your review, for Pacman and system Flatpaks, need confirmation again.
+- Checks use an isolated repository cache in `$XDG_CACHE_HOME/archupdater/pacman`
+  (normally `~/.cache/archupdater/pacman`). Pacman asks for confirmation if the final
+  transaction differs from the original selection.
+- Flatpak apps update to the exact commit whose permissions were checked. If the check fails,
+  the app is left unselected. If the commit changes, check again to review the new release.
+  ArchUpdater uses Flatpak's own authorization for system apps. This requires the Arch
+  packages `flatpak` and `python-gobject` on systems with Flatpak apps.
 - If Arch Linux news cannot be checked, proceeding requires an explicit override.
 - Privileged steps run in a separate helper that asks for administrator authentication
   through Polkit each time it starts, once per update session.

@@ -10,8 +10,9 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from archupdater.domain.aur import AurPkgbuildReview, AurReviewFile
+from archupdater.domain.aur import AurPkgbuildReview, AurPreviousFile, AurReviewFile
 from archupdater.services import aur_sources
+from archupdater.services.aur_review_checks import assess_review, srcinfo_version
 from archupdater.services.aur_errors import AurBuildError, AurPkgbuildFetchError
 from archupdater.services.aur_rpc import AurRpcClient
 from archupdater.services.aur_vcs import AurVcsTracker
@@ -40,6 +41,8 @@ class AurReviewManager:
     CHECKOUT_TIMEOUT_SECONDS = 120
     CHECKOUT_MAX_BYTES = 16 * 1024 * 1024
     CHECKOUT_MAX_FILES = 512
+    HISTORY_TIMEOUT_SECONDS = 120
+    HISTORY_MAX_COMMITS = 300
 
     def prepare(
         self,
@@ -47,6 +50,10 @@ class AurReviewManager:
         package_base: str | None = None,
         *,
         lock_vcs_sources: bool = False,
+        installed_version: str = "",
+        installed_commit: str = "",
+        maintainer_changed: bool = False,
+        previous_maintainer: str = "",
     ) -> AurPkgbuildReview:
         resolved_base = self._resolve_package_base(package_name, package_base)
         temporary_dir = tempfile.TemporaryDirectory(prefix="archupdater-aur-review-")
@@ -67,6 +74,18 @@ class AurReviewManager:
                 package_name=package_name,
                 package_base=resolved_base,
             )
+            previous_commit, previous_files = self._previous_version(
+                resolved_base,
+                Path(temporary_dir.name) / "history.git",
+                installed_version=installed_version,
+                installed_commit=installed_commit,
+            )
+            assessment = assess_review(
+                reviewed_files,
+                previous_files if previous_commit else None,
+                maintainer_changed=maintainer_changed,
+                previous_maintainer=previous_maintainer,
+            )
             preparation_id = uuid.uuid4().hex
             review = AurPkgbuildReview(
                 package_name=package_name,
@@ -77,6 +96,9 @@ class AurReviewManager:
                 files=reviewed_files,
                 vcs_sources=vcs_sources,
                 preparation_id=preparation_id,
+                previous_commit=previous_commit,
+                previous_files=previous_files,
+                assessment=assessment,
             )
             self._prepared_checkouts[preparation_id] = _PreparedAurCheckout(
                 temporary_dir=temporary_dir,
@@ -157,6 +179,107 @@ class AurReviewManager:
                 f"Could not clone the AUR repository for {package_base}: "
                 f"{details or result.exit_code}"
             )
+
+    def _clone_history(self, package_base: str, history_path: Path) -> bool:
+        encoded_base = urllib.parse.quote(package_base, safe="")
+        result = self.runner.run(
+            [
+                str(self.GIT_PATH),
+                "clone",
+                "--bare",
+                "--quiet",
+                f"https://aur.archlinux.org/{encoded_base}.git",
+                str(history_path),
+            ],
+            timeout_seconds=self.HISTORY_TIMEOUT_SECONDS,
+        )
+        return result.exit_code == 0
+
+    def _previous_version(
+        self,
+        package_base: str,
+        history_path: Path,
+        *,
+        installed_version: str,
+        installed_commit: str,
+    ) -> tuple[str, tuple[AurPreviousFile, ...]]:
+        """Find the build files of the installed version in the AUR Git history.
+
+        The reviewed checkout is shallow, so the history lives in a separate bare
+        clone that is never built from. Any failure means no previous version.
+        """
+        if not installed_version and not installed_commit:
+            return "", ()
+        try:
+            if not self._clone_history(package_base, history_path):
+                return "", ()
+            commit = self._history_commit(history_path, installed_version, installed_commit)
+            if not commit:
+                return "", ()
+            return commit, self._history_files(history_path, commit)
+        except (AurPkgbuildFetchError, OSError):
+            return "", ()
+
+    def _git_history(self, history_path: Path, *arguments: str) -> str | None:
+        result = self.runner.run(
+            [str(self.GIT_PATH), f"--git-dir={history_path}", *arguments],
+            timeout_seconds=self.INFO_TIMEOUT_SECONDS,
+        )
+        return result.stdout if result.exit_code == 0 else None
+
+    def _history_commit(
+        self,
+        history_path: Path,
+        installed_version: str,
+        installed_commit: str,
+    ) -> str:
+        if installed_commit and re.fullmatch(r"[0-9a-fA-F]{40,64}", installed_commit):
+            resolved = self._git_history(
+                history_path, "rev-parse", "--verify", "--quiet", f"{installed_commit}^{{commit}}"
+            )
+            if resolved and resolved.strip():
+                return resolved.strip().lower()
+        if not installed_version:
+            return ""
+        commits = self._git_history(
+            history_path,
+            "log",
+            "--format=%H",
+            "-n",
+            str(self.HISTORY_MAX_COMMITS),
+            "HEAD",
+            "--",
+            ".SRCINFO",
+        )
+        for commit in (commits or "").split():
+            if not re.fullmatch(r"[0-9a-fA-F]{40,64}", commit):
+                continue
+            srcinfo = self._git_history(history_path, "show", f"{commit}:.SRCINFO")
+            if srcinfo is not None and srcinfo_version(srcinfo) == installed_version:
+                return commit.lower()
+        return ""
+
+    def _history_files(self, history_path: Path, commit: str) -> tuple[AurPreviousFile, ...]:
+        listing = self._git_history(history_path, "ls-tree", "-r", "-z", "--full-tree", commit)
+        if listing is None:
+            return ()
+        files: list[AurPreviousFile] = []
+        total_size = 0
+        for entry in listing.split("\0"):
+            header, _tab, path = entry.partition("\t")
+            parts = header.split()
+            if len(parts) != 3 or parts[1] != "blob" or not path:
+                continue
+            if self._has_unsafe_path_characters(path) or len(files) >= self.CHECKOUT_MAX_FILES:
+                continue
+            content = self._git_history(history_path, "cat-file", "blob", parts[2])
+            if content is None or "\0" in content:
+                continue
+            total_size += len(content.encode("utf-8"))
+            if total_size > self.CHECKOUT_MAX_BYTES:
+                return ()
+            files.append(AurPreviousFile(path=path, content=content))
+        return tuple(sorted(files, key=lambda item: item.path))
 
     def _checkout_commit(self, checkout_path: Path) -> str:
         result = self.runner.run(

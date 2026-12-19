@@ -5,6 +5,10 @@ from typing import Callable
 
 from PySide6.QtCore import QSettings
 
+from archupdater.domain.aur_release_age import (
+    AUR_RELEASE_DELAY_OPTIONS_HOURS,
+    DEFAULT_AUR_RELEASE_DELAY_HOURS,
+)
 from archupdater.i18n.manager import SYSTEM_LANGUAGE
 
 
@@ -23,6 +27,7 @@ class AppSettings:
     cleanup_unused_flatpak_runtimes: bool = False
     aur_updates_enabled: bool = False
     auto_close_after_success: bool = False
+    aur_release_delay_hours: int = DEFAULT_AUR_RELEASE_DELAY_HOURS
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +49,8 @@ class SettingsService:
     CLEANUP_UNUSED_FLATPAK_RUNTIMES_KEY = "updates/cleanup_unused_flatpak_runtimes"
     AUR_UPDATES_ENABLED_KEY = "updates/aur_updates_enabled"
     AUTO_CLOSE_AFTER_SUCCESS_KEY = "ui/auto_close_after_success"
+    AUR_RELEASE_DELAY_HOURS_KEY = "updates/aur_release_delay_hours"
+    SETUP_COMPLETED_KEY = "setup/completed"
 
     def __init__(self) -> None:
         self._settings = QSettings()
@@ -62,6 +69,23 @@ class SettingsService:
         for spec in self._setting_specs(app_settings.start_on_login):
             value = spec.coerce(getattr(app_settings, spec.attribute))
             self._settings.setValue(spec.key, value)
+        self._settings.sync()
+
+    def setup_required(self) -> bool:
+        """Whether this user has never completed the first-run setup.
+
+        Users upgrading from 1.2.x or earlier already have settings: they are
+        marked as set up without seeing the window.
+        """
+        if self._coerce_bool(self._settings.value(self.SETUP_COMPLETED_KEY, False)):
+            return False
+        if any(key != self.SETUP_COMPLETED_KEY for key in self._settings.allKeys()):
+            self.mark_setup_completed()
+            return False
+        return True
+
+    def mark_setup_completed(self) -> None:
+        self._settings.setValue(self.SETUP_COMPLETED_KEY, True)
         self._settings.sync()
 
     def has_cleanup_unused_flatpak_runtimes_preference(self) -> bool:
@@ -124,6 +148,12 @@ class SettingsService:
                 False,
                 self._coerce_bool,
             ),
+            SettingSpec(
+                "aur_release_delay_hours",
+                self.AUR_RELEASE_DELAY_HOURS_KEY,
+                DEFAULT_AUR_RELEASE_DELAY_HOURS,
+                self._coerce_aur_release_delay,
+            ),
         )
 
     def _coerce_language(self, value: object) -> str:
@@ -143,6 +173,12 @@ class SettingsService:
     def _coerce_auto_check_interval(self, value: object) -> int:
         interval = self._coerce_int(value, 24)
         return interval if interval in AUTO_CHECK_INTERVAL_OPTIONS else 24
+
+    def _coerce_aur_release_delay(self, value: object) -> int:
+        delay = self._coerce_int(value, DEFAULT_AUR_RELEASE_DELAY_HOURS)
+        if delay in AUR_RELEASE_DELAY_OPTIONS_HOURS:
+            return delay
+        return DEFAULT_AUR_RELEASE_DELAY_HOURS
 
     def _coerce_restart_mode(self, value: object) -> str:
         normalized = str(value).strip().lower()

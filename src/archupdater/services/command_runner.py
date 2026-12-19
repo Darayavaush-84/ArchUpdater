@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import selectors
+import shutil
 import signal
 import subprocess
 import time
@@ -10,7 +11,7 @@ from datetime import datetime
 
 from archupdater.domain.command_log import CommandLogEntry
 from archupdater.domain.errors import BackendError, BackendUnavailableError
-from archupdater.process_lifecycle import arm_parent_death_signal
+from archupdater.process_lifecycle import supervised_command
 
 
 class CommandRunnerError(BackendError):
@@ -48,13 +49,14 @@ class CommandRunner:
         timeout = self.default_timeout_seconds if timeout_seconds is None else timeout_seconds
         process: subprocess.Popen[bytes] | None = None
         try:
+            if shutil.which(command[0], path=env.get("PATH")) is None:
+                raise CommandNotAvailableError(f"Command not available: {command[0]}")
             process = subprocess.Popen(
-                command,
+                supervised_command(command),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
                 start_new_session=True,
-                preexec_fn=arm_parent_death_signal,
             )
         except FileNotFoundError as exc:
             raise CommandNotAvailableError(f"Command not available: {command[0]}") from exc

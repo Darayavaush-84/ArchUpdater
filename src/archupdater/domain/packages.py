@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from archupdater.domain.aur_release_age import AurReleaseHold
 from archupdater.domain.enums import UpdateSource
+from archupdater.domain.flatpak_permissions import FlatpakPermission
+from archupdater.domain.security_advisories import SecurityAdvisory
 from archupdater.domain.package_metadata import (
     AurPackageMetadata,
     FirmwarePackageMetadata,
@@ -47,6 +50,14 @@ class PackageUpdate:
     blocked_by_config: bool = False
     blocked_reason: str | None = None
     skipped_by_pkgbuild_review: bool = False
+    security_advisories: list[SecurityAdvisory] = field(default_factory=list)
+    added_permissions: list[FlatpakPermission] = field(default_factory=list)
+    release_hold: AurReleaseHold | None = None
+    release_hold_overridden: bool = False
+
+    @property
+    def held_back(self) -> bool:
+        return self.release_hold is not None and not self.release_hold_overridden
 
     @property
     def id(self) -> str:
@@ -135,6 +146,7 @@ class UpdateCounters:
     flatpak: int = 0
     firmware: int = 0
     plasma_widgets: int = 0
+    aur_waiting: int = 0
 
 
 def package_counter_snapshot(packages: list[PackageUpdate]) -> UpdateCounters:
@@ -144,4 +156,6 @@ def package_counter_snapshot(packages: list[PackageUpdate]) -> UpdateCounters:
             continue
         counter_field = package.source.counter_field
         setattr(counters, counter_field, getattr(counters, counter_field) + 1)
+        if package.source is UpdateSource.AUR and package.held_back:
+            counters.aur_waiting += 1
     return counters

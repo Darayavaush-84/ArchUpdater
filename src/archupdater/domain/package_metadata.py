@@ -36,6 +36,8 @@ class AurPackageMetadata:
     out_of_date: str | None = None
     first_submitted: str | None = None
     last_modified: str | None = None
+    last_modified_timestamp: int | None = None
+    release_delay_hours: int | None = None
     licenses: list[str] = field(default_factory=list)
     groups: list[str] = field(default_factory=list)
     provides: list[str] = field(default_factory=list)
@@ -56,6 +58,7 @@ class FlatpakPackageMetadata:
     remote: str | None = None
     branch: str | None = None
     runtime: str | None = None
+    reviewed_commit: str | None = None
 
 
 @dataclass(slots=True)
